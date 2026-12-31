@@ -13,6 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 
 
+class TemporaryError(RuntimeError):
+    """Transient failure; the caller decides whether it is safe to retry."""
+
+
 def generate_json(instruction: str, contents: str | types.Part, schema: dict) -> str:
     settings = dotenv_values(ROOT / ".env", interpolate=False) | os.environ
     key = (settings.get("GEMINI_API_KEY") or "").strip()
@@ -38,16 +42,18 @@ def generate_json(instruction: str, contents: str | types.Part, schema: dict) ->
                     ),
                 )
     except (httpx.TimeoutException, TimeoutError):
-        raise RuntimeError("Hết thời gian chờ Gemini. Không tự gửi lại.") from None
+        raise TemporaryError("Hết thời gian chờ Gemini.") from None
     except errors.APIError as exc:
         if exc.code in (401, 403):
             message = "Gemini từ chối truy cập. Kiểm tra API key và quyền của dự án."
         elif exc.code == 429:
             message = "Gemini đã đạt giới hạn yêu cầu hoặc hạn mức sử dụng."
         elif exc.code in (408, 504):
-            message = "Hết thời gian chờ Gemini. Không tự gửi lại."
+            message = "Hết thời gian chờ Gemini."
         else:
             message = "Gemini không xử lý được yêu cầu. Kiểm tra model, API key và dịch vụ."
+        if exc.code in (408, 429, 500, 502, 503, 504):
+            raise TemporaryError(message) from None
         raise RuntimeError(message) from None
     except httpx.HTTPError:
         raise RuntimeError("Không thể kết nối an toàn tới Gemini.") from None

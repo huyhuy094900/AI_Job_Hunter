@@ -10,7 +10,7 @@ from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from src.filters import Decision, Reason, filter_jobs
+from src.filters import Decision, Reason, check_description, filter_jobs
 from src.models import Job
 from src.parsers.posting import parse_detail, validate_url
 
@@ -106,16 +106,7 @@ class Client:
 def check_detail(job: Job, html: str, config: dict, today: date) -> Decision:
     job = parse_detail(html, job.source, job)
     checked = filter_jobs([job], config, today=today)[0]
-    if checked.reason != Reason.PASSED:
-        return checked
-    jd = job.description or ""
-    # ponytail: Sàng lọc đoạn ngắn/cắt cụt; hiệu chỉnh khi có mẫu thật được phép.
-    if (len(jd.split()) < 10 or jd.casefold() == job.title.casefold()
-            or jd.endswith(("...", "…"))):
-        return Decision(job, Reason.REVIEW, "thiếu mô tả công việc đáng tin cậy")
-    if not job.url:
-        return Decision(job, Reason.REVIEW, "thiếu URL công việc")
-    return checked
+    return check_description(checked)
 
 
 def collect(config: dict, source: str, parse_search: Callable[[str], list[Job]], *,

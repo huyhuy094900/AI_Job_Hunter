@@ -152,6 +152,19 @@ def _evaluate(job: Job, config: dict, today: date) -> Decision:
     return Decision(job, Reason.PASSED)
 
 
+def check_description(checked: Decision) -> Decision:
+    if checked.reason != Reason.PASSED:
+        return checked
+    job = checked.job
+    jd = (job.description or "").strip()
+    # ponytail: Sàng lọc đoạn ngắn/cắt cụt; hiệu chỉnh khi có mẫu thật được phép.
+    if len(jd.split()) < 10 or jd.casefold() == job.title.casefold() or jd.endswith(("...", "…")):
+        return Decision(job, Reason.REVIEW, "thiếu mô tả công việc đáng tin cậy")
+    if not job.url:
+        return Decision(job, Reason.REVIEW, "thiếu URL công việc")
+    return checked
+
+
 def filter_jobs(jobs: list[Job], config: dict, *, today: date) -> list[Decision]:
     seen = set()
     decisions = []

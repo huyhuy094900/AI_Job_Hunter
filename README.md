@@ -40,7 +40,7 @@ The demo uses 18 synthetic listings and needs no credentials. The fixed date kee
 
 ## Configuration
 
-[config.yaml](config.yaml) uses JSON syntax, a subset of YAML 1.2. It defines search keywords, allowed and excluded roles and levels, and a 30-day age limit. The `6.5` score threshold is reserved for future matching; it does not affect today's filters.
+[config.yaml](config.yaml) uses JSON syntax, a subset of YAML 1.2. It defines search keywords, allowed and excluded roles and levels, and a 30-day age limit. The matcher applies `score_threshold` (6.5 by default) only after mandatory conditions pass. It never overrides the initial filters.
 
 For optional services, create a local environment file **without overwriting an existing one**:
 
@@ -50,7 +50,7 @@ For optional services, create a local environment file **without overwriting an 
 
 Environment variables override `.env`. Keep secrets out of Git, shell commands and logs. Store real resumes and profiles in `data/`, not in `tests/fixtures/`.
 
-### Gemini (only for `profile`)
+### Gemini (resume extraction and matching)
 
 Create a key in [Google AI Studio](https://aistudio.google.com/apikey), restrict it to the Gemini API and set `GEMINI_API_KEY` in `.env`. `GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. Choose a model that supports both PDF input and structured output.
 
@@ -102,4 +102,6 @@ Tests use synthetic listings, generated PDFs, mocked Gemini responses and an in-
 
 ## Project Status
 
-Phase 06 is implemented and tested offline. Resume extraction and listing filters are not yet connected. AI matching, scheduled collection and Telegram notifications are not implemented. The project does not submit applications.
+Phase 07: [match_jobs](src/ai/job_matcher.py) is a Python function, not yet wired to the CLI. It sends a validated profile and filtered job descriptions to Gemini (not the PDF), in batches of four with a default limit of 30 uncached jobs. It returns scored and qualified matches plus pending IDs and reasons. Results and skill assessments are private: keep the `data/matches/` cache out of Git. Run `python -m pytest -q -s tests/test_job_matcher.py::test_offline_example` to see three simulated scores and decisions. A missing mandatory qualification overrides even a 9/10. Changing the threshold reuses scores; changing the rubric, profile or job requirements triggers a new evaluation.
+
+Pipeline integration, scheduling and Telegram notifications are pending. The project does not submit applications.
