@@ -73,24 +73,31 @@ def check_connection() -> bool:
     return True
 
 
-def upsert_job(job: Job) -> dict:
+def upsert_job(job: Job, *, ready_for_scoring: bool = False) -> dict:
+    """Only verified details can replace an existing JD or queue a job for scoring."""
     rows = _query("""
         insert into job_hunter.jobs (source, source_job_id, title, company, location, url,
-                                     description, posted_at, salary, employment_level)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                     description, posted_at, salary, employment_level,
+                                     experience_requirements, employment_type, ready_for_scoring)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (job_id) do update set
             title = excluded.title,
             company = coalesce(excluded.company, jobs.company),
             location = coalesce(excluded.location, jobs.location),
             url = coalesce(excluded.url, jobs.url),
-            description = coalesce(excluded.description, jobs.description),
+            description = case when excluded.ready_for_scoring then excluded.description
+                               else coalesce(jobs.description, excluded.description) end,
+            ready_for_scoring = jobs.ready_for_scoring or excluded.ready_for_scoring,
             posted_at = coalesce(excluded.posted_at, jobs.posted_at),
             salary = coalesce(excluded.salary, jobs.salary),
             employment_level = coalesce(excluded.employment_level, jobs.employment_level),
+            experience_requirements = coalesce(excluded.experience_requirements, jobs.experience_requirements),
+            employment_type = coalesce(excluded.employment_type, jobs.employment_type),
             updated_at = current_timestamp
         returning *
     """, (job.source, job.source_job_id, job.title, job.company, job.location, job.url,
-          job.description, job.posted_at, job.salary, job.employment_level))
+          job.description, job.posted_at, job.salary, job.employment_level,
+          job.experience_requirements, job.employment_type, ready_for_scoring))
     return rows[0]
 
 
@@ -103,8 +110,28 @@ def get_job(job_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def list_pending_jobs(since, today) -> list[dict]:
+    return _query("""
+        select * from job_hunter.jobs
+        where ready_for_scoring and scored_at is null and notified_at is null and user_status is null
+          and posted_at between %s and %s
+        order by last_attempt_at nulls first, first_seen_at, job_id
+    """, (since, today))
+
+
+def update_pending(job_id: str, *, retry: bool) -> None:
+    _query("""
+        update job_hunter.jobs set ready_for_scoring = %s,
+            last_attempt_at = case when %s then current_timestamp else last_attempt_at end
+        where job_id = %s and ready_for_scoring and scored_at is null
+          and notified_at is null and user_status is null returning job_id
+    """, (retry, retry, job_id))
+
+
 def save_ai_result(job_id: str, score: float, reason: str,
-                   matched_skills: list[str], missing_skills: list[str]) -> bool:
+                   matched_skills: list[str], missing_skills: list[str], *,
+                   eligible: bool | None = None, experience_match: str | None = None,
+                   education_match: str | None = None, hard_requirement_issues: list[str] | None = None) -> bool:
     if type(score) not in (float, int) or not 0 <= score <= 10:
         raise ValueError("Điểm AI phải là số từ 0 đến 10.")
     if not isinstance(reason, str) or not reason.strip():
@@ -115,9 +142,12 @@ def save_ai_result(job_id: str, score: float, reason: str,
     return bool(_query("""
         update job_hunter.jobs set ai_score = %s, ai_reason = %s,
             matched_skills = %s, missing_skills = %s,
-            scored_at = current_timestamp, updated_at = current_timestamp
-        where job_id = %s returning job_id
-    """, (score, reason.strip(), matched_skills, missing_skills, job_id)))
+            eligible = %s, experience_match = %s, education_match = %s, hard_requirement_issues = %s,
+            ready_for_scoring = false, scored_at = current_timestamp, updated_at = current_timestamp
+        where job_id = %s and user_status is null and notified_at is null and scored_at is null
+        returning job_id
+    """, (score, reason.strip(), matched_skills, missing_skills, eligible, experience_match,
+          education_match, hard_requirement_issues, job_id)))
 
 
 def mark_notified(job_id: str) -> bool:

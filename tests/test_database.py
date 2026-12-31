@@ -41,6 +41,9 @@ def memory(monkeypatch):
             job_id text generated always as (lower(source) || ':' || source_job_id) stored unique,
             first_seen_at text default current_timestamp, updated_at text default current_timestamp,
             ai_score real, ai_reason text, matched_skills text, missing_skills text,
+            ready_for_scoring integer, last_attempt_at text,
+            experience_requirements text, employment_type text, eligible integer,
+            experience_match text, education_match text, hard_requirement_issues text,
             scored_at text, notified_at text, user_status text, applied_at text
         )
     """)
@@ -100,6 +103,36 @@ def test_refresh_preserves_state(memory, status, action):
     assert json.loads(after["missing_skills"]) == ["SQL"]
     for field in ("company", "salary", "first_seen_at", "scored_at", "ai_reason", "notified_at", "applied_at"):
         assert after[field] == before[field]
+
+
+def test_pending_keeps_full_description_and_match_inputs(memory):
+    from src.ai.job_matcher import Match
+
+    full = replace(JOB, description='Dùng Python để huấn luyện mô hình phân loại ảnh.',
+                   experience_requirements='Intern', employment_type='Part-time')
+    db.upsert_job(full, ready_for_scoring=True)
+    db.upsert_job(replace(JOB, description='Dùng Python...' * 10))
+    row, = db.list_pending_jobs(JOB.posted_at, JOB.posted_at)
+    assert row['description'] == full.description
+    assert row['experience_requirements'] == 'Intern' and row['employment_type'] == 'Part-time'
+    result = Match(job_id=JOB.job_id, score=9, reason='Thiếu chứng chỉ', eligible=True,
+                   matched_skills=[], missing_skills=[], experience_match='Đạt',
+                   education_match='Đạt', hard_requirement_issues=['Thiếu chứng chỉ'])
+    assert db.save_ai_result(**result.model_dump())
+    assert not db.list_pending_jobs(JOB.posted_at, JOB.posted_at)
+    stored = db.get_job(JOB.job_id)
+    assert stored['eligible'] == 0 and stored['notified_at'] is None
+    assert json.loads(stored['hard_requirement_issues']) == result.hard_requirement_issues
+
+
+def test_pending_priority_and_rejection(memory):
+    for key in 'abc':
+        db.upsert_job(replace(JOB, source_job_id=key), ready_for_scoring=True)
+    db.update_pending('itviec:a', retry=True)
+    db.update_pending('itviec:b', retry=False)
+    rows = db.list_pending_jobs(JOB.posted_at, JOB.posted_at)
+    assert [r['source_job_id'] for r in rows] == ['c', 'a']
+    assert rows[-1]['last_attempt_at'] and not rows[-1]['scored_at']
 
 
 def test_lists_and_terminal_applied_state(memory):

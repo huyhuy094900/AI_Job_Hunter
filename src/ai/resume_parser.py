@@ -97,7 +97,7 @@ def _read_pdf(path: Path) -> bytes:
     return data
 
 
-def _profile_path() -> Path:
+def profile_path() -> Path:
     directory = gemini.ROOT / "data"
     target = directory / "profile.json"
     if directory.is_symlink() or target.is_symlink() or (target.exists() and not target.is_file()):
@@ -105,11 +105,7 @@ def _profile_path() -> Path:
     return target
 
 
-def parse_resume(path: Path) -> None:
-    data = _read_pdf(path)
-    _profile_path().parent.mkdir(mode=0o700, exist_ok=True)
-    part = types.Part.from_bytes(data=data, mime_type="application/pdf")
-    text = gemini.generate_json(_INSTRUCTION, part, Profile.model_json_schema())
+def validate_profile(text: str | bytes) -> Profile:
     try:
         profile = Profile.model_validate_json(text)
     except ValidationError:
@@ -121,7 +117,15 @@ def parse_resume(path: Path) -> None:
     if any(not (p.name or p.description) for p in profile.projects):
         raise ValueError("Thiếu thông tin nhận diện dự án.")
 
-    target = _profile_path()
+    return profile
+
+
+def parse_resume(path: Path) -> None:
+    data = _read_pdf(path)
+    profile_path().parent.mkdir(mode=0o700, exist_ok=True)
+    part = types.Part.from_bytes(data=data, mime_type="application/pdf")
+    profile = validate_profile(gemini.generate_json(_INSTRUCTION, part, Profile.model_json_schema()))
+    target = profile_path()
     with NamedTemporaryFile(dir=target.parent, mode="w", encoding="utf-8", delete_on_close=False) as file:
         file.write(profile.model_dump_json(indent=2) + "\n")
         file.flush()

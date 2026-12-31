@@ -3,7 +3,9 @@
 import math
 import time
 import warnings
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import date
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPSConnection
@@ -109,46 +111,79 @@ def check_detail(job: Job, html: str, config: dict, today: date) -> Decision:
     return check_description(checked)
 
 
+@dataclass
+class CollectionReport:
+    counts: Counter = field(default_factory=Counter)
+    rejected: set[str] = field(default_factory=set)
+
+
+def prepare_jobs(jobs: list[Job], config: dict, today: date, history, report: CollectionReport,
+                 client: Client | None = None) -> list[Job]:
+    """Search cards need a verified detail page. Offline fixtures already contain JDs."""
+    stats = report.counts
+    stats['Collected'] += len(jobs)
+    unique = {}
+    for job in jobs:
+        if job.job_id not in unique or not unique[job.job_id].url:
+            unique[job.job_id] = job
+    stats['Duplicates'] += len(jobs) - len(unique)
+    ready = []
+    for decision in filter_jobs(list(unique.values()), config, today=today):
+        job = decision.job
+        if (decision.reason not in (Reason.PASSED, Reason.REVIEW)
+                or job.posted_at and (today - job.posted_at).days > config['max_age_days']):
+            stats['Filtered'] += 1
+            report.rejected.add(job.job_id)
+            continue
+        previous = history(job.job_id) if history else None
+        if previous and (previous.get('user_status') or previous.get('notified_at') or previous.get('scored_at')):
+            stats['History'] += 1
+            continue
+        if client is None:
+            result = check_description(decision)
+        else:
+            if not job.url or not job.url.startswith(client.prefix):
+                stats['Missing Data'] += 1
+                report.rejected.add(job.job_id)
+                continue
+            try:
+                html = client.html(job.url)
+                stats['Details'] += 1
+                try:
+                    result = check_detail(job, html, config, today)
+                except ValueError:
+                    stats['Missing Data'] += 1
+                    report.rejected.add(job.job_id)
+                    continue
+            except (OSError, HTTPException, ValueError, RuntimeError, OverflowError) as exc:
+                if not ready:
+                    raise
+                stats['Partial'] += 1
+                warnings.warn(f"Dừng {client.source}: {exc}. Kết quả chưa đầy đủ.", stacklevel=2)
+                break
+        if result.reason == Reason.PASSED:
+            ready.append(result.job)
+        else:
+            stats['Missing Data' if result.reason == Reason.REVIEW else 'Filtered'] += 1
+            report.rejected.add(job.job_id)
+    return ready
+
+
 def collect(config: dict, source: str, parse_search: Callable[[str], list[Job]], *,
-            today: date | None, history: Callable[[str], dict | None] | None) -> list[Job]:
+            today: date | None, history: Callable[[str], dict | None] | None,
+            report: CollectionReport | None = None) -> list[Job]:
     """One page per keyword. Optional history accepts database.get_job, never opens the DB by default."""
     today = today or date.today()
-    ready = []
     client = Client(source, config.get(source.casefold()))
     try:
         client.check_robots()
-        jobs = {}
+        jobs = []
         for keyword in dict.fromkeys(k.strip() for k in config["search_keywords"]):
             term = "-".join(keyword.lower().split()) if source == "ITviec" else keyword
             url = client.template.replace("{keyword}", quote(term, safe=""))
-            for job in parse_search(client.html(url)):
-                if job.job_id not in jobs or not jobs[job.job_id].url:
-                    jobs[job.job_id] = job
-
-        for decision in filter_jobs(list(jobs.values()), config, today=today):
-            job = decision.job
-            if decision.reason not in (Reason.PASSED, Reason.REVIEW):
-                continue
-            if job.posted_at and (today - job.posted_at).days > config["max_age_days"]:
-                continue
-            if not job.url or not job.url.startswith(client.prefix):
-                continue
-            if history:
-                previous = history(job.job_id)
-                if previous and (previous.get("user_status") or previous.get("notified_at") or previous.get("scored_at")):
-                    continue
-            html = client.html(job.url)
-            try:
-                result = check_detail(job, html, config, today)
-            except ValueError as exc:
-                warnings.warn(f"{source}: bỏ qua JD không hợp lệ: {exc}", stacklevel=2)
-                continue
-            if result.reason == Reason.PASSED:
-                ready.append(result.job)
+            jobs.extend(parse_search(client.html(url)))
+        return prepare_jobs(jobs, config, today, history, report or CollectionReport(), client)
     except (OSError, HTTPException, ValueError, RuntimeError, OverflowError) as exc:
-        if not ready:
-            raise RuntimeError(f"dừng thu thập: {exc}") from exc
-        warnings.warn(f"Dừng {source}: {exc}. Kết quả chưa đầy đủ.", stacklevel=2)
+        raise RuntimeError(f"dừng thu thập: {exc}") from exc
     finally:
         client.connection.close()
-    return ready

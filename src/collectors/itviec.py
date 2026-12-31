@@ -11,8 +11,8 @@ from src.parsers.itviec import parse_itviec_job, parse_itviec_search
 
 
 def search_itviec(config: dict, *, today: date | None = None,
-                  history: Callable[[str], dict | None] | None = None) -> list[Job]:
-    return collect(config, "ITviec", parse_itviec_search, today=today, history=history)
+                  history: Callable[[str], dict | None] | None = None, report=None) -> list[Job]:
+    return collect(config, "ITviec", parse_itviec_search, today=today, history=history, report=report)
 
 
 def load_itviec_jobs(path: Path) -> tuple[list[Job], list[str]]:

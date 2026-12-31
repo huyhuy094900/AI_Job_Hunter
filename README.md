@@ -87,6 +87,18 @@ Review `data/profile.json` locally against the resume. Verify skills and achieve
 
 **Collection status** — `python main.py collect --source all` also accepts `itviec` or `topdev`. Both sources are disabled by default. The CLI explains why and exits with code `1` when no source can run, rather than reporting zero matches.
 
+**Search pipeline** — run from the repository root:
+
+```sh
+python main.py run --mock          # synthetic listings/profile, mock Gemini and in-memory DB
+python main.py run --mock --limit 5
+python main.py run --limit 5       # reports disabled sources while HTTP is pending
+```
+
+Mock runs use 2026-05-12 and discard their database on exit. They never read the real profile, secrets or match cache. `--limit` bounds new evaluations, not collection or cached results. `Pending` counts deferred and failed evaluations; `Failed` is the failed subset. `Missing Data` is separate. Counts start at the parser output, after any within-page deduplication.
+
+Before a live run, review the profile and schema. On an existing pre-08 database, apply **only** the phase 08 `ALTER TABLE` and grants at the end of [schema.sql](sql/schema.sql) in a transaction, not the initial setup. Live access requires both per-source approval and explicit `--confirm-services` consent to contact approved sites, read and write Supabase, and send profile and job data to Gemini. Never enable a source until access and URLs are verified.
+
 ## Testing
 
 ```sh
@@ -102,6 +114,6 @@ Tests use synthetic listings, generated PDFs, mocked Gemini responses and an in-
 
 ## Project Status
 
-Phase 07: [match_jobs](src/ai/job_matcher.py) is a Python function, not yet wired to the CLI. It sends a validated profile and filtered job descriptions to Gemini (not the PDF), in batches of four with a default limit of 30 uncached jobs. It returns scored and qualified matches plus pending IDs and reasons. Results and skill assessments are private: keep the `data/matches/` cache out of Git. Run `python -m pytest -q -s tests/test_job_matcher.py::test_offline_example` to see three simulated scores and decisions. A missing mandatory qualification overrides even a 9/10. Changing the threshold reuses scores; changing the rubric, profile or job requirements triggers a new evaluation.
+Phase 08: [run_pipeline](src/pipeline.py) checks history before downloading details, stores complete candidates before applying the budget, and retries unscored jobs within the age window. [match_jobs](src/ai/job_matcher.py) evaluates up to 30 uncached jobs by default in batches of four. Keep the private `data/matches/` cache out of Git. `result.ready` contains newly saved `(Job, Match)` pairs in descending score order, only when eligible and at or above the configured threshold.
 
-Pipeline integration, scheduling and Telegram notifications are pending. The project does not submit applications.
+No notifications are sent or marked as sent. Scheduling, Telegram and automatic submission are not part of this pipeline.

@@ -54,13 +54,15 @@ class Results:
     scored: list[Match] = field(default_factory=list)
     qualified: list[Match] = field(default_factory=list)
     pending: dict[str, str] = field(default_factory=dict)
+    failed: set[str] = field(default_factory=set)
+    attempted: int = 0
 
 
-def _score_batch(contents: str) -> dict[str, Match]:
+def _score_batch(contents: str, generate) -> dict[str, Match]:
     schema = {"type": "array", "items": Match.model_json_schema()}
     for attempt in range(2):
         try:
-            raw = gemini.generate_json(_RUBRIC, contents, schema)
+            raw = generate(_RUBRIC, contents, schema)
             break
         except gemini.TemporaryError:
             if attempt:
@@ -83,7 +85,8 @@ def _score_batch(contents: str) -> dict[str, Match]:
 
 
 def match_jobs(jobs: list[Job], profile: Profile, config: dict, *, today: date,
-               limit: int = 30, batch_size: int = 4, cache_dir: Path = gemini.ROOT / 'data' / 'matches') -> Results:
+               limit: int = 30, batch_size: int = 4, cache_dir: Path | None = gemini.ROOT / 'data' / 'matches',
+               generate=None) -> Results:
     """Only uncached requests count toward the limit. Failures never become scores."""
     if type(limit) is not int or limit < 1 or type(batch_size) is not int or not 1 <= batch_size <= 8:
         raise ValueError("limit phải dương và batch_size phải từ 1 đến 8")
@@ -104,12 +107,14 @@ def match_jobs(jobs: list[Job], profile: Profile, config: dict, *, today: date,
             'experience_requirements', 'employment_type',
         )}
         # Refilter every run, but changing the cutoff does not change Gemini's score.
-        key = json.dumps([_RUBRIC, profile_data, data], sort_keys=True)
-        path = cache_dir / (hashlib.sha256(key.encode()).hexdigest() + '.json')
-        try:
-            cached = Match.model_validate_json(path.read_bytes())
-        except (FileNotFoundError, ValidationError):
-            cached = None
+        path = cached = None
+        if cache_dir is not None:
+            key = json.dumps([_RUBRIC, profile_data, data], sort_keys=True)
+            path = cache_dir / (hashlib.sha256(key.encode()).hexdigest() + '.json')
+            try:
+                cached = Match.model_validate_json(path.read_bytes())
+            except (FileNotFoundError, ValidationError):
+                pass
         if cached and cached.job_id == job.job_id:
             result.scored.append(cached)
         elif len(waiting) >= limit:
@@ -117,25 +122,28 @@ def match_jobs(jobs: list[Job], profile: Profile, config: dict, *, today: date,
         else:
             waiting.append((data, path))
 
+    result.attempted = len(waiting)
     for start in range(0, len(waiting), batch_size):
         batch = waiting[start:start + batch_size]
         payload = json.dumps({"profile": profile_data, "jobs": [data for data, _ in batch]},
                              ensure_ascii=False)
         try:
-            matches = _score_batch(payload)
+            matches = _score_batch(payload, gemini.generate_json if generate is None else generate)
         except (RuntimeError, ValueError):
             matches = {}
         for data, path in batch:
             job_id = data['job_id']
             match = matches.get(job_id)
             if match is None:
+                result.failed.add(job_id)
                 result.pending[job_id] = 'Gemini lỗi hoặc kết quả không hợp lệ'
                 continue
-            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=cache_dir, delete_on_close=False) as tmp:
-                tmp.write(match.model_dump_json().encode())
-                tmp.close()
-                Path(tmp.name).replace(path)
+            if path is not None:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
+                    tmp.write(match.model_dump_json().encode())
+                    tmp.close()
+                    Path(tmp.name).replace(path)
             result.scored.append(match)
 
     result.scored.sort(key=lambda m: (-m.score, m.job_id))

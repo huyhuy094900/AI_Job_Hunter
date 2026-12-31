@@ -55,4 +55,18 @@ create policy bot_jobs on job_hunter.jobs for all to job_hunter_bot
     using (current_user = 'job_hunter_bot')
     with check (current_user = 'job_hunter_bot');
 
+-- Giai đoạn 08: với database đã tạo, chỉ chạy khối từ ALTER TABLE dưới đây đến trước COMMIT trong một giao dịch.
+alter table job_hunter.jobs
+    add column ready_for_scoring boolean not null default false,
+    add column last_attempt_at timestamptz,
+    add column experience_requirements text,
+    add column employment_type text,
+    add column eligible boolean,
+    add column experience_match text,
+    add column education_match text,
+    add column hard_requirement_issues text[];
+grant insert (experience_requirements, employment_type, ready_for_scoring) on job_hunter.jobs to job_hunter_bot;
+grant update (experience_requirements, employment_type, ready_for_scoring, last_attempt_at, eligible, experience_match,
+              education_match, hard_requirement_issues) on job_hunter.jobs to job_hunter_bot;
+
 commit;

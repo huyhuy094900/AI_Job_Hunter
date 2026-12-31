@@ -59,11 +59,17 @@ def _collect(source: str, config: dict, today: date) -> int:
 def main():
     parser = argparse.ArgumentParser(description="Tạo hồ sơ, thu thập và lọc tin tuyển dụng.")
     commands = parser.add_subparsers(dest="command")
+    run = commands.add_parser("run", help="Tìm, đánh giá và lưu tin, không gửi Telegram")
+    run.add_argument("--limit", type=int, default=30, help="Số tin chấm mới tối đa (mặc định 30)")
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--mock", action="store_true", help="Chạy hoàn toàn ngoại tuyến với dữ liệu giả")
+    mode.add_argument("--confirm-services", action="store_true",
+                      help="Cho phép truy cập nguồn đã duyệt, Supabase và gửi hồ sơ/JD tới Gemini")
     collect = commands.add_parser("collect", help="Thu thập từ nguồn đã được phép")
     collect.add_argument("--source", choices=("itviec", "topdev", "all"), default="all")
     profile = commands.add_parser("profile", help="Gửi PDF cho Gemini để tạo data/profile.json")
     profile.add_argument("--resume", type=Path, required=True, help="PDF trong workspace sẽ được gửi tới Google")
-    parser.add_argument("--as-of", type=date.fromisoformat, default=date.today(),
+    parser.add_argument("--as-of", type=date.fromisoformat,
                         metavar="YYYY-MM-DD", help="Ngày đối chiếu, mặc định là hôm nay")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--itviec-file", type=Path, metavar="FILE.json", help="Nhập JSON ITviec")
@@ -89,6 +95,21 @@ def main():
         return 0
     try:
         config = load_config()
+        if args.command == "run":
+            from src.pipeline import run_pipeline
+
+            try:
+                result = run_pipeline(config, today=args.as_of, mock=args.mock, limit=args.limit,
+                                      confirm_services=args.confirm_services)
+            except (RuntimeError, ValueError, OSError) as exc:
+                raise SystemExit(f"Pipeline dừng: {exc}") from None
+            for job, match in result.ready:
+                print(f"{match.score:g}/10 | {job.job_id} | {job.title} | {job.company or '—'} | {job.url}")
+            if result.stats['Attempted'] > 0 and result.stats['Failed'] == result.stats['Attempted']:
+                print('Gemini: toàn bộ lượt chấm mới thất bại. Tin vẫn chờ chấm lại.', file=sys.stderr)
+                return 1
+            return 0 if result.available else 1
+        args.as_of = args.as_of or date.today()
         if args.command == "collect":
             return _collect(args.source, config, args.as_of)
         if args.itviec_html:
