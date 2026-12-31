@@ -1,0 +1,23 @@
+{
+  "name": "Ứng viên mẫu 01",
+  "target_roles": ["AI Engineer", "Machine Learning Engineer", "NLP Engineer"],
+  "target_levels": ["Intern", "Fresher"],
+  "preferred_locations": ["Hà Nội"],
+  "education": {
+    "major": "Khoa học máy tính",
+    "status": "Sinh viên năm cuối"
+  },
+  "skills": ["Python", "SQL", "pandas", "scikit-learn", "PyTorch", "Git"],
+  "projects": [
+    {
+      "title": "Phân loại chủ đề tin tức tiếng Việt",
+      "description": "So sánh TF-IDF và mô hình học sâu trên cùng một tập kiểm thử, đánh giá bằng macro F1."
+    },
+    {
+      "title": "Dự báo số lượt thuê xe",
+      "description": "Tạo đặc trưng theo thời gian và so sánh sai số dự báo của hai mô hình hồi quy."
+    }
+  ],
+  "work_experience": [],
+  "expected_salary": null
+}

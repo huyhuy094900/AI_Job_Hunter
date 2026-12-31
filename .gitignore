@@ -1,0 +1,49 @@
+# Local CVs and candidate data. Keep real records in private/.
+/private/
+/data/
+/cvs/
+/profiles/
+/personal_data/
+*.pdf
+*.doc
+*.docx
+*profile*.json
+*profile*.yml
+*profile*.yaml
+*cv*.json
+*candidate*.json
+*.sqlite*
+*.db
+
+# Only synthetic data belongs in tests/fixtures/.
+!tests/fixtures/**
+
+# Secrets, including inside test directories
+.env
+.env.*
+*.env
+!.env.example
+credentials/
+secrets/
+*credentials.*
+secrets.*
+*service_account*.json
+*service-account*.json
+*token*.json
+*.pem
+*.key
+*.p12
+
+# Python, macOS and temporary files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+tmp/
+temp/
+*.log
+*.tmp
+*.bak
+*.swp
+*~

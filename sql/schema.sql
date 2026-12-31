@@ -1,0 +1,58 @@
+-- Khởi tạo một lần trong Supabase SQL Editor sau khi xem xét.
+-- Không đặt mật khẩu trong SQL Editor. Đặt riêng bằng \password trong psql.
+begin;
+
+create role job_hunter_bot login noinherit;
+create schema job_hunter;
+revoke all on schema job_hunter from public, anon, authenticated, service_role;
+
+create table job_hunter.jobs (
+    source text not null check (source in ('ITviec', 'TopDev', 'Indeed')),
+    source_job_id text not null check (btrim(source_job_id) <> ''),
+    job_id text generated always as (lower(source) || ':' || source_job_id) stored primary key,
+    title text not null check (btrim(title) <> ''),
+    company text,
+    location text,
+    url text,
+    description text,
+    posted_at date,
+    salary text,
+    employment_level text,
+    first_seen_at timestamptz not null default current_timestamp,
+    updated_at timestamptz not null default current_timestamp,
+
+    ai_score double precision check (ai_score between 0 and 10),
+    ai_reason text check (btrim(ai_reason) <> ''),
+    matched_skills text[],
+    missing_skills text[],
+    scored_at timestamptz,
+    processing_status text generated always as
+        (case when scored_at is null then 'found' else 'scored' end) stored,
+    check (num_nonnulls(ai_score, ai_reason, matched_skills, missing_skills, scored_at) in (0, 5)),
+
+    notified_at timestamptz,
+    notification_status text generated always as
+        (case when notified_at is null then 'not_sent' else 'sent' end) stored,
+    check (notified_at is null or scored_at is not null),
+
+    user_status text check (user_status in ('saved', 'skipped', 'applied')),
+    applied_at timestamptz,
+    check ((applied_at is not null) = (user_status is not distinct from 'applied'))
+);
+
+alter table job_hunter.jobs enable row level security;
+revoke all on job_hunter.jobs from public, anon, authenticated, service_role;
+grant usage on schema job_hunter to job_hunter_bot;
+grant select on job_hunter.jobs to job_hunter_bot;
+grant insert (source, source_job_id, title, company, location, url, description,
+              posted_at, salary, employment_level) on job_hunter.jobs to job_hunter_bot;
+grant update (title, company, location, url, description, posted_at, salary, employment_level,
+              updated_at, ai_score, ai_reason, matched_skills, missing_skills, scored_at,
+              notified_at, user_status, applied_at) on job_hunter.jobs to job_hunter_bot;
+
+-- Chỉ role của bot có policy. Không cấp quyền DELETE hoặc TRUNCATE.
+create policy bot_jobs on job_hunter.jobs for all to job_hunter_bot
+    using (current_user = 'job_hunter_bot')
+    with check (current_user = 'job_hunter_bot');
+
+commit;

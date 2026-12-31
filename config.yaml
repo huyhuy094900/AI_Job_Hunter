@@ -1,0 +1,28 @@
+{
+  "max_age_days": 30,
+  "score_threshold": 6.5,
+  "locations": ["Hà Nội", "Ha Noi", "Hanoi"],
+  "roles": [
+    "AI", "Artificial Intelligence", "Trí tuệ nhân tạo",
+    "ML", "Machine Learning", "Học máy", "GenAI", "Generative AI",
+    "LLM", "LLMs", "Large Language Model", "Large Language Models", "Mô hình ngôn ngữ lớn",
+    "NLP", "Natural Language Processing", "Xử lý ngôn ngữ tự nhiên",
+    "Computer Vision", "Thị giác máy tính"
+  ],
+  "excluded_roles": [
+    "Data Analyst", "Data Engineer", "Phân tích dữ liệu", "Kỹ sư dữ liệu",
+    "Backend", "Back End", "Frontend", "Front End", "Full Stack", "Fullstack",
+    "Business Analyst", "Product Owner", "Marketing", "Sales", "Recruiter", "Designer",
+    "Content Writer", "Content Creator", "Copywriter", "QA", "QC", "Tester", "Quality Assurance"
+  ],
+  "allowed_levels": [
+    "Intern", "Interns", "Internship", "Thực tập", "TTS", "Fresher", "Freshers",
+    "Fresh Graduate", "Fresh Graduates", "New Graduate", "New Graduates",
+    "Mới tốt nghiệp", "Mới ra trường"
+  ],
+  "excluded_levels": [
+    "Junior", "Jr", "Middle", "Mid", "Senior", "Sr", "Staff", "Principal",
+    "Lead", "Leader", "Manager", "Director", "Trung cấp", "Cao cấp",
+    "Trưởng nhóm", "Trưởng phòng", "Quản lý", "Giám đốc"
+  ]
+}

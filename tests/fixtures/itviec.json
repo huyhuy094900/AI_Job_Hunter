@@ -1,0 +1,26 @@
+[
+  {
+    "keyword": "AI",
+    "source_job_id": "demo-001",
+    "title": "  AI Intern  ",
+    "company": "Phòng Lab Mẫu",
+    "location": "Hanoi",
+    "description": "Thực tập phân loại văn bản tiếng Việt với Python.",
+    "posted_at": "2026-05-10",
+    "employment_level": "Intern",
+    "salary": null
+  },
+  {
+    "keyword": "NLP",
+    "source_job_id": "demo-001",
+    "title": "AI Intern",
+    "company": "Phòng Lab Mẫu",
+    "location": "Hà Nội"
+  },
+  {
+    "keyword": "Machine Learning",
+    "source_job_id": "demo-002",
+    "title": "Machine Learning Engineer",
+    "company": "Xưởng Mẫu"
+  }
+]
