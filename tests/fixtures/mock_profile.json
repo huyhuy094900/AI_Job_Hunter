@@ -1,23 +1,28 @@
 {
-  "name": "Ứng viên mẫu 01",
-  "target_roles": ["AI Engineer", "Machine Learning Engineer", "NLP Engineer"],
-  "target_levels": ["Intern", "Fresher"],
-  "preferred_locations": ["Hà Nội"],
-  "education": {
-    "major": "Khoa học máy tính",
-    "status": "Sinh viên năm cuối"
-  },
-  "skills": ["Python", "SQL", "pandas", "scikit-learn", "PyTorch", "Git"],
+  "education": ["Final-year BSc student in Computer Science"],
+  "programming_languages": ["Python", "SQL"],
+  "technical_skills": ["Git", "Data cleaning", "Feature engineering"],
+  "frameworks_and_libraries": ["pandas", "scikit-learn", "PyTorch"],
+  "ai_ml_knowledge": ["Text classification", "TF-IDF", "Regression", "Model evaluation"],
   "projects": [
     {
-      "title": "Phân loại chủ đề tin tức tiếng Việt",
-      "description": "So sánh TF-IDF và mô hình học sâu trên cùng một tập kiểm thử, đánh giá bằng macro F1."
+      "name": "Vietnamese news classification",
+      "description": "Compared a TF-IDF baseline with a neural classifier on a held-out test set.",
+      "technologies": ["Python", "scikit-learn", "PyTorch"],
+      "responsibilities": ["Cleaned article text", "Trained both models", "Analyzed errors by topic"],
+      "achievements": ["Improved macro F1 from 0.74 to 0.80 on the same test set"]
     },
     {
-      "title": "Dự báo số lượt thuê xe",
-      "description": "Tạo đặc trưng theo thời gian và so sánh sai số dự báo của hai mô hình hồi quy."
+      "name": "Bike rental demand forecasting",
+      "description": "Predicted hourly rentals from historical demand and calendar features.",
+      "technologies": ["Python", "pandas", "scikit-learn"],
+      "responsibilities": ["Built lag features", "Compared two regression models using a chronological split"],
+      "achievements": []
     }
   ],
   "work_experience": [],
-  "expected_salary": null
+  "internship_experience": [],
+  "certifications": [],
+  "language_skills": ["Vietnamese: native", "English: reading technical documentation"],
+  "achievements": []
 }

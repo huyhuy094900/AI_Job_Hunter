@@ -17,13 +17,15 @@ class Job:
     posted_at: date | None = None
     salary: str | None = None
     employment_level: str | None = None
+    experience_requirements: str | None = None
+    employment_type: str | None = None
 
     @property
     def job_id(self) -> str:
         return f"{self.source.casefold()}:{self.source_job_id}"
 
 
-SOURCES = {name.casefold(): name for name in ("ITviec", "TopDev", "Indeed")}
+SOURCES = {name.casefold(): name for name in ("ITviec", "TopDev")}
 LOCATIONS = {
     "hanoi": "Hà Nội",
     "ha noi": "Hà Nội",
@@ -56,7 +58,7 @@ def parse_job(record: object) -> Job:
 
     source = data["source"].casefold()
     if source not in SOURCES:
-        raise ValueError("source phải là ITviec, TopDev hoặc Indeed")
+        raise ValueError("source phải là ITviec hoặc TopDev")
     data["source"] = SOURCES[source]
     if location := data.get("location"):
         data["location"] = LOCATIONS.get(location.casefold(), location)

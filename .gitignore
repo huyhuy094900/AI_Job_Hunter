@@ -15,14 +15,14 @@
 *.sqlite*
 *.db
 
-# Only synthetic data belongs in tests/fixtures/.
-!tests/fixtures/**
+# Only this synthetic profile may bypass the profile rule.
+!/tests/fixtures/mock_profile.json
 
 # Secrets, including inside test directories
 .env
 .env.*
 *.env
-!.env.example
+!/.env.example
 credentials/
 secrets/
 *credentials.*
@@ -33,6 +33,11 @@ secrets.*
 *.pem
 *.key
 *.p12
+*.crt
+
+# Local editor and assistant settings
+.vscode/
+.claude/settings.local.json
 
 # Python, macOS and temporary files
 .venv/
@@ -42,7 +47,9 @@ __pycache__/
 .DS_Store
 tmp/
 temp/
+logs/
 *.log
+*.log.*
 *.tmp
 *.bak
 *.swp

@@ -1,30 +1,18 @@
-"""Nhập JSON do người dùng cung cấp, không truy cập website ITviec."""
+"""Collect ITviec pages or load the existing offline JSON format."""
 
 import json
-import re
+from collections.abc import Callable
+from datetime import date
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from src.models import Job, parse_job
+from src.collectors.common import check_detail as check_detail, collect
+from src.models import Job
+from src.parsers.itviec import parse_itviec_job, parse_itviec_search
 
 
-def parse_itviec_job(record: object) -> Job:
-    if not isinstance(record, dict):
-        raise ValueError("cần một đối tượng JSON")
-    fields = {"source": "ITviec", **record}
-    fields.pop("keyword", None)  # Từ khóa tìm kiếm không tham gia định danh tin.
-    job = parse_job(fields)
-    if job.source != "ITviec":
-        raise ValueError("không phải nguồn ITviec")
-    if any(text and not text.isprintable() for text in (job.source_job_id, job.title, job.company, job.location)):
-        raise ValueError("ký tự điều khiển trong thông tin hiển thị")
-    if job.url:
-        url = urlsplit(job.url)
-        if (url.scheme != "https" or not re.fullmatch(r"(?:www\.)?itviec\.com(?::443)?", url.netloc.lower())
-                or not url.path.strip("/") or not job.url.isprintable() or "\\" in job.url
-                or re.search(r"%(?![a-fA-F0-9]{2})", job.url)):
-            raise ValueError("url phải là liên kết HTTPS tới một trang trên itviec.com")
-    return job
+def search_itviec(config: dict, *, today: date | None = None,
+                  history: Callable[[str], dict | None] | None = None) -> list[Job]:
+    return collect(config, "ITviec", parse_itviec_search, today=today, history=history)
 
 
 def load_itviec_jobs(path: Path) -> tuple[list[Job], list[str]]:

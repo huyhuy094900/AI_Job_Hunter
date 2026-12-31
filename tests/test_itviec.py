@@ -49,7 +49,7 @@ def test_invalid_url(url):
 
 def test_bad_rows_do_not_discard_valid_jobs(tmp_path):
     path = tmp_path / "batch.json"
-    rows = [None, {"title": "AI Intern"}, SAMPLE | {"source": "Indeed"},
+    rows = [None, {"title": "AI Intern"}, SAMPLE | {"source": "TopDev"},
             SAMPLE | {"posted_at": "hôm qua"}, SAMPLE | {"unknown": True},
             SAMPLE | {"title": "AI\x1b[2J"}, SAMPLE, SAMPLE | {"source_job_id": "002"}]
     path.write_text(json.dumps(rows), encoding="utf-8-sig")

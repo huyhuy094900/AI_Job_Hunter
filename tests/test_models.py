@@ -23,7 +23,7 @@ def test_mock_jobs():
     assert jobs[5].employment_level is None
     assert jobs[11].location == "Remote"
     assert jobs[15].company is jobs[15].location is jobs[15].url is None
-    assert jobs[17].job_id == "indeed:0081"
+    assert jobs[17].job_id == "itviec:0081"
     assert jobs[17].title == "LLM Engineer"
     assert jobs[17].salary is None
 

@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## AI Job Hunter
 
-Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và đánh giá tin tuyển dụng; người dùng quyết định ứng tuyển và tự gửi hồ sơ. Phát triển từ đầu trên MacBook với VS Code và Claude Code, chạy local trước, triển khai cloud sau khi được yêu cầu.
+Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và đánh giá tin tuyển dụng; người dùng quyết định ứng tuyển và tự gửi hồ sơ. Chạy cục bộ trước, chỉ triển khai lên cloud khi được yêu cầu.
 
-Đây là mục tiêu và quy tắc cho các phiên làm việc, không phải danh sách tính năng đã triển khai. Chỉ thực hiện giai đoạn người dùng yêu cầu. Giai đoạn khởi tạo chỉ tạo `CLAUDE.md`; chờ Prompt 01 trước khi viết Python, cài thư viện hoặc tạo thư mục chức năng.
+Chỉ thực hiện giai đoạn người dùng yêu cầu. Giai đoạn 05 kết thúc với parser và bộ thu thập ITviec, TopDev đã kiểm thử ngoại tuyến. HTTP **pending** cho từng nguồn: giữ `access_approved: false` đến khi xác nhận quyền tự động và đường dẫn. Chưa xác minh HTML hay tin thật. Giai đoạn 06 (Gemini Resume Parser) độc lập với HTTP.
 
 ## Công nghệ đã thống nhất
 
@@ -18,7 +18,7 @@ Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và 
 ## Luồng dữ liệu dự kiến
 
 1. **Hồ sơ:** Khi được phép gửi CV, dùng Gemini đọc PDF và trích xuất hồ sơ ứng viên thành JSON có cấu trúc. Kiểm tra dữ liệu trước khi dùng để so khớp. Không suy diễn kỹ năng hay kinh nghiệm không có trong CV.
-2. **Tìm việc mỗi 3 ngày:** Lấy tin từ ITviec, TopDev và Indeed bằng phương thức được từng nguồn cho phép. Chuẩn hóa về cùng định dạng, giữ liên kết ứng tuyển và loại trùng giữa các nguồn cũng như giữa các lần chạy.
+2. **Tìm việc mỗi 3 ngày:** Chỉ ITviec và TopDev. Tách HTTP Collector (lấy HTML khi được phép) khỏi HTML Parser (chỉ xử lý chuỗi được cung cấp, không I/O, không chạy JavaScript). Chuẩn hóa về `Job`, giữ liên kết ứng tuyển, loại trùng, lọc sơ bộ rồi bổ sung JD và kiểm tra lại. Dùng `search_keywords` trong `config.yaml`. Không suy ngày đăng từ ngày thu thập, không chuyển tin thiếu JD sang chấm điểm. JSON ngoại tuyến chỉ để kiểm thử và dự phòng, không thêm bộ nhập tay. Chỉ xác nhận tích hợp tự động khi thực sự lấy được tin thật bằng phương thức được phép.
 3. **Lọc bắt buộc:** Chỉ xét việc tại **Hà Nội**, cấp **Intern hoặc Fresher**, thuộc **AI hoặc Machine Learning**. Các chức danh phù hợp gồm AI Engineer, Machine Learning Engineer, Generative AI Engineer, LLM Engineer, AI Developer, NLP Engineer, Computer Vision Engineer, AI Intern, Machine Learning Intern và tên gọi tương đương. Chức danh phù hợp không thay thế điều kiện về địa điểm và cấp độ.
 4. **Đánh giá:** Gemini so sánh hồ sơ với mô tả công việc và chấm từ 0 đến 10. Python kiểm tra kết quả. Chỉ thông báo khi xác nhận đủ mọi điều kiện bắt buộc **và** điểm hợp lệ **từ 6.5 trở lên**. Không dùng điểm cao để bù cho điều kiện thiếu hoặc không đạt.
 5. **Lưu và thông báo:** Lưu dữ liệu công việc, kết quả đánh giá và trạng thái vào Supabase. Khi gặp lại một tin, giữ lựa chọn của người dùng và tránh gửi lại thông báo. Gửi một bản tổng hợp qua Telegram, cho phép xem từng tin bằng phân trang.
@@ -35,7 +35,7 @@ Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và 
 ## Ngoài phạm vi hiện tại
 
 - Không tự động ứng tuyển, gửi CV hay gửi email cho nhà tuyển dụng. Không viết Cover Letter hàng loạt.
-- Không gửi danh sách việc làm qua Gmail, tạo email HTML, xuất CSV hoặc theo dõi phỏng vấn và offer.
+- Không thêm nguồn tuyển dụng khác, không dùng Gmail API hay Email Job Alert, không nghiên cứu thêm email hoặc OAuth. Không tạo email HTML, xuất CSV hoặc theo dõi phỏng vấn và offer.
 - Không xây dựng website frontend, hệ thống nhiều người dùng hoặc tự huấn luyện mô hình AI.
 
 ## Cách làm việc mỗi giai đoạn
@@ -47,4 +47,21 @@ Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và 
 
 ## Lệnh kiểm thử
 
-Giai đoạn khởi tạo chưa có ứng dụng, bộ kiểm thử hay lệnh build/lint. Sau khi đã thiết lập Python 3.12, cài pytest và có bài kiểm thử, dùng `python3.12 -m pytest` để chạy toàn bộ hoặc `python3.12 -m pytest path/to/test_file.py::test_name` để chạy một bài. Thay đường dẫn và tên mẫu bằng giá trị thực trong workspace.
+Dùng `.venv/bin/python -m pytest -q` để chạy toàn bộ hoặc `.venv/bin/python -m pytest -q tests/test_itviec_html.py tests/test_collect.py` cho hai nguồn. Kết quả fixture không chứng minh truy cập trực tuyến.
+
+## TOKEN EFFICIENCY RULES
+
+- Ưu tiên implementation thay vì giải thích dài.
+- Chỉ đọc những file liên quan trực tiếp.
+- Không đọc lại toàn bộ project nếu không cần.
+- Không lặp lại nội dung đã giải thích.
+- Không tự nghiên cứu web khi đã có đủ thông tin.
+- Không in lại toàn bộ source code vừa viết trong chat.
+- Chỉ giải thích những hàm và quyết định kỹ thuật mới.
+- Không tự tạo thêm các giai đoạn phụ.
+- Không hỏi lại những quyết định đã được xác nhận.
+- Không viết báo cáo dài sau khi hoàn thành.
+- Giữ phần tổng kết dưới 30 dòng, trừ khi tôi
+  chủ động yêu cầu giải thích chi tiết.
+- Khi có trở ngại bên ngoài, ghi nhận chính xác
+  và tiếp tục các công việc độc lập có thể thực hiện.

@@ -64,7 +64,7 @@ def load_config(path: Path = Path(__file__).resolve().parents[1] / "config.yaml"
     score = config.get("score_threshold")
     if type(score) not in (int, float) or not 0 <= score <= 10:
         raise ValueError("score_threshold phải là số từ 0 đến 10")
-    for key in ("locations", "roles", "excluded_roles", "allowed_levels", "excluded_levels"):
+    for key in ("search_keywords", "locations", "roles", "excluded_roles", "allowed_levels", "excluded_levels"):
         terms = config.get(key)
         if not isinstance(terms, list) or not terms or not all(isinstance(t, str) and _words(t) for t in terms):
             raise ValueError(f"{key} phải là danh sách các cụm từ không rỗng")
@@ -123,7 +123,7 @@ def _evaluate(job: Job, config: dict, today: date) -> Decision:
         return Decision(job, Reason.ROLE, job.title)
 
     level = job.employment_level or ""
-    jd = job.description or ""
+    jd = "\n".join(filter(None, (job.description, job.experience_requirements)))
     excluded = config["excluded_levels"]
     conflict = (_match(level, excluded) or _match(job.title, excluded)
                 or _jd_level(jd, excluded) or _required_experience(jd))

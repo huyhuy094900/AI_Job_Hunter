@@ -24,12 +24,12 @@
     "employment_level": "Fresher"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "nlp-03",
     "title": "NLP Intern",
     "company": "Dấu Thanh AI",
     "location": "Ha Noi",
-    "url": "https://indeed.example/jobs/nlp-03",
+    "url": "https://itviec.example/jobs/nlp-03",
     "description": "Chuẩn hóa câu tiếng Việt và đo độ chính xác của mô hình nhận dạng thực thể.",
     "posted_at": "2026-05-09",
     "salary": null,
@@ -60,12 +60,12 @@
     "employment_level": "Fresher"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "ai-06",
     "title": "AI Engineer",
     "company": "Vệt Sao Computing",
     "location": "Hà Nội",
-    "url": "https://indeed.example/jobs/ai-06",
+    "url": "https://itviec.example/jobs/ai-06",
     "description": "Phát triển mô hình gợi ý sản phẩm từ lịch sử mua hàng bằng Python và PyTorch.",
     "posted_at": "2026-05-10",
     "employment_level": null
@@ -94,12 +94,12 @@
     "employment_level": "Senior"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "jr-09",
     "title": "Junior AI Engineer",
     "company": "Mạch Nguồn Labs",
     "location": "Hà Nội",
-    "url": "https://indeed.example/jobs/jr-09",
+    "url": "https://itviec.example/jobs/jr-09",
     "description": "Theo dõi chất lượng mô hình phát hiện bất thường. Yêu cầu 1 năm kinh nghiệm làm việc với dữ liệu chuỗi thời gian.",
     "posted_at": "2026-05-06",
     "employment_level": "Junior"
@@ -127,12 +127,12 @@
     "employment_level": "Fresher"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "remote-12",
     "title": "Machine Learning Intern",
     "company": "Cloud Fern Research",
     "location": "Remote",
-    "url": "https://indeed.example/jobs/remote-12",
+    "url": "https://itviec.example/jobs/remote-12",
     "description": "Làm việc từ xa, hỗ trợ so sánh các mô hình phân loại âm thanh.",
     "posted_at": "2026-05-09",
     "employment_level": "Intern"
@@ -149,12 +149,12 @@
     "employment_level": "Fresher"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "da-14",
     "title": "Data Analyst",
     "company": "Lúa Vàng Metrics",
     "location": "Hà Nội",
-    "url": "https://indeed.example/jobs/da-14",
+    "url": "https://itviec.example/jobs/da-14",
     "description": "Dùng SQL và Power BI để lập báo cáo doanh thu hằng tuần cho nhóm vận hành.",
     "posted_at": "2026-05-11",
     "employment_level": "Intern"
@@ -172,7 +172,7 @@
     "employment_level": "Intern"
   },
   {
-    "source": "Indeed",
+    "source": "ITviec",
     "source_job_id": "partial-16",
     "title": "AI Developer",
     "company": null,
@@ -192,12 +192,12 @@
     "employment_level": "Intern"
   },
   {
-    "source": " indeed ",
+    "source": " itviec ",
     "source_job_id": "0081",
     "title": "  LLM Engineer  ",
     "company": "Sổ Tay Labs",
     "location": " Hà Nội ",
-    "url": "https://indeed.example/jobs/0081",
+    "url": "https://itviec.example/jobs/0081",
     "description": "Đánh giá chất lượng tóm tắt của mô hình ngôn ngữ trên các tài liệu công khai.",
     "posted_at": "2026-05-12",
     "salary": "  ",

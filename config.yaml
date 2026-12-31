@@ -2,9 +2,26 @@
   "max_age_days": 30,
   "score_threshold": 6.5,
   "locations": ["Hà Nội", "Ha Noi", "Hanoi"],
+  "search_keywords": [
+    "AI", "Machine Learning", "Deep Learning", "Generative AI", "LLM", "NLP", "Computer Vision"
+  ],
+  "itviec": {
+    "access_approved": false,
+    "search_url_template": "https://itviec.com/it-jobs/{keyword}",
+    "detail_url_prefix": "https://itviec.com/it-jobs/",
+    "max_requests": 16,
+    "min_interval_seconds": 3
+  },
+  "topdev": {
+    "access_approved": false,
+    "search_url_template": "https://topdev.vn/jobs/search?keyword={keyword}",
+    "detail_url_prefix": null,
+    "max_requests": 16,
+    "min_interval_seconds": 3
+  },
   "roles": [
     "AI", "Artificial Intelligence", "Trí tuệ nhân tạo",
-    "ML", "Machine Learning", "Học máy", "GenAI", "Generative AI",
+    "ML", "Machine Learning", "Deep Learning", "Học máy", "GenAI", "Generative AI",
     "LLM", "LLMs", "Large Language Model", "Large Language Models", "Mô hình ngôn ngữ lớn",
     "NLP", "Natural Language Processing", "Xử lý ngôn ngữ tự nhiên",
     "Computer Vision", "Thị giác máy tính"
