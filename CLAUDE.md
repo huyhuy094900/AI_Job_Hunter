@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và đánh giá tin tuyển dụng; người dùng quyết định ứng tuyển và tự gửi hồ sơ. Chạy cục bộ trước, chỉ triển khai lên cloud khi được yêu cầu.
 
-Chỉ thực hiện giai đoạn người dùng yêu cầu. Giai đoạn 05 kết thúc với parser và bộ thu thập ITviec, TopDev đã kiểm thử ngoại tuyến. HTTP **pending** cho từng nguồn: giữ `access_approved: false` đến khi xác nhận quyền tự động và đường dẫn. Chưa xác minh HTML hay tin thật. Giai đoạn 06 (Gemini Resume Parser) độc lập với HTTP. Giai đoạn 10–11 hoàn thiện Interactive Job Tracker (`/jobs`, `/saved`, `/applied`, `/stats`) và On-demand AI Application Assistant (`src/ai/application_assistant.py`: Cover Letter, Email, Gợi ý CV theo yêu cầu bằng `gemini.generate_json`, cache bộ nhớ, chỉ gọi sau khi chọn chức năng + ngôn ngữ).
+Chỉ thực hiện giai đoạn người dùng yêu cầu. Phiên bản đầu tiên (Giai đoạn 01–12) đã hoàn thiện mã nguồn và kiểm thử ngoại tuyến toàn hệ thống: thu thập & lọc 4 nguồn (ITviec, Glints, CareerLink, JobsGO; giữ tương thích lịch sử TopDev), chấm điểm Gemini, Supabase PostgreSQL (`jobs` + `scheduler_state` qua `002_scheduler_state.sql`), Telegram Bot polling cá nhân (Interactive Job Tracker, On-demand AI Application Assistant, `/search`, `/status`) và Scheduler 72 giờ UTC opt-in (`--schedule --confirm-services`). Chưa tự chạy kiểm chứng trực tuyến khi chưa có xác nhận.
 
 ## Công nghệ đã thống nhất
 

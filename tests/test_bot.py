@@ -835,3 +835,140 @@ def test_ai_assistant_missing_profile_gemini_errors_and_unauthorized(bot, monkey
         assert 'JD' in jd_err['text'] and button(jd_err, 'Quay lại công việc')
         gemini.generate_json.assert_not_called()
     bot(scenario)
+
+
+def test_status_search_permissions_and_auto_notification_view_isolation(offline, monkeypatch):
+    rows = [row('a', 9), row('b', 8), row('c', 7.5)]
+    records = {r['job_id']: r for r in rows}
+    records['itviec:b']['user_status'] = 'saved'
+    state = {
+        'lock_owner': None, 'locked_at': None,
+        'last_run_at': datetime(2026, 5, 12, 3, 0, tzinfo=timezone.utc),
+        'last_run_status': 'partial', 'last_run_error': None,
+        'last_success_at': datetime(2026, 5, 9, 3, 0, tzinfo=timezone.utc),
+        'next_run_at': datetime(2026, 5, 15, 3, 0, tzinfo=timezone.utc),
+        'consecutive_failures': 0,
+        'last_sources': {'ITviec': 'ok', 'Glints': 'error', 'CareerLink': 'ok', 'JobsGO': 'ok'},
+        'last_stats': {'Collected': 20, 'Scored': 3, 'Qualified': 2},
+        'last_notification_at': None, 'last_notified_ids': [], 'pending_notified_ids': [],
+    }
+    monkeypatch.setattr(database, 'list_qualified_jobs', Mock(return_value=rows))
+    monkeypatch.setattr(database, 'get_job', Mock(side_effect=records.get))
+    monkeypatch.setattr(database, 'list_saved_jobs', Mock(
+        side_effect=lambda: [r for r in records.values() if r.get('user_status') == 'saved']))
+    monkeypatch.setattr(database, 'get_scheduler_state', Mock(return_value=state))
+    monkeypatch.setattr(database, 'count_queue_status', Mock(
+        return_value={'pending_score': 2, 'pending_notify': 1}))
+    monkeypatch.setattr(database, 'save_job', Mock(side_effect=lambda jid: (
+        records[jid].__setitem__('user_status', 'saved') or True)))
+    monkeypatch.setattr(handlers, '_error', fail_handler)
+
+    calls = []
+    next_mid = [50]
+
+    async def request(self, url, method, request_data=None, **kw):
+        action = url.rsplit('/', 1)[-1]
+        params = request_data.parameters if request_data else {}
+        if action == 'getMe':
+            result = BOT
+        else:
+            calls.append((action, params))
+            if action == 'answerCallbackQuery':
+                result = True
+            elif action == 'sendMessage':
+                mid = next_mid[0]
+                next_mid[0] += 1
+                result = {'message_id': mid, 'date': 123, 'chat': CHAT, 'text': params['text'], 'from': BOT}
+            else:
+                result = {'message_id': params['message_id'], 'date': 123, 'chat': CHAT,
+                          'text': params['text'], 'from': BOT}
+        return 200, json.dumps({'ok': True, 'result': result}).encode()
+
+    apps = []
+    monkeypatch.setattr(HTTPXRequest, 'do_request', request)
+    monkeypatch.setattr(Application, 'run_polling', lambda app, **kw: apps.append(app))
+    assert main.main() == 0
+    app, = apps
+
+    async def send(text, user=OWNER, chat=CHAT, mid=50):
+        message = {'message_id': mid, 'date': 123, 'chat': chat, 'from': BOT, 'text': 'demo'}
+        if text.startswith('/'):
+            message.update({'from': user, 'text': text, 'entities': [
+                {'type': 'bot_command', 'offset': 0, 'length': len(text)}]})
+            data = {'message': message}
+        else:
+            data = {'callback_query': {'id': 'cb', 'chat_instance': 'test', 'from': user,
+                                       'message': message, 'data': text}}
+        before = len(calls)
+        await app.process_update(Update.de_json({'update_id': 1, **data}, app.bot))
+        return calls[before:]
+
+    async def scenario():
+        async with app:
+            # Người dùng không được phép bị chặn trên /search và /status
+            for cmd in ('/search', '/status'):
+                assert (await send(cmd, user=OWNER | {'id': 999}))[0][1]['text'] == messages.DENIED
+
+            # Mặc định không có --confirm-services -> /search bị tắt
+            (_, denied_search), = await send('/search')
+            assert denied_search['text'] == messages.SEARCH_DISABLED
+
+            # /status hiển thị đầy đủ lịch chạy, trạng thái nguồn và hàng đợi
+            (_, status_msg), = await send('/status')
+            assert 'Scheduler: ⏸️ Đang tắt' in status_msg['text']
+            assert '12/05/2026 10:00 (GMT+7)' in status_msg['text']
+            assert 'Glints: ❌ Lỗi truy cập' in status_msg['text']
+            assert 'Chờ chấm AI: 2 · Chờ gửi thông báo: 1' in status_msg['text']
+
+            # Người dùng đang xem /saved (message_id = 52)
+            (_, saved_card), = await send('/saved')
+            saved_mid = next_mid[0] - 1
+            saved_jd_cb = button(saved_card, 'chi tiết JD')['callback_data']
+
+            # Thông báo tự động mới đến (message_id = 53) với tin [a, c]
+            send_notification = app.bot_data['scheduler'].send_notification
+            notif_mid = await send_notification('🤖 Bản tin mới', [('itviec:a', 9), ('itviec:c', 7.5)])
+            assert notif_mid != saved_mid
+            notif_params = calls[-1][1]
+            open_new_cb = button(notif_params, 'Xem công việc mới')['callback_data']
+
+            # Nút cũ trên /saved vẫn thao tác ĐÚNG tin b, không bị thông báo mới làm nhầm Job!
+            _, (_, saved_jd) = await send(saved_jd_cb, mid=saved_mid)
+            assert saved_jd['message_id'] == saved_mid and 'Chi tiết JD' in saved_jd['text']
+            # Bấm Xem công việc mới trên bản tin mở ĐÚNG danh sách bản tin mới (a rồi c)
+            _, (_, new1) = await send(open_new_cb, mid=notif_mid)
+            assert new1['message_id'] == notif_mid and 'Công việc 1/2' in new1['text']
+            assert button(new1, 'Mở trang ứng tuyển')['url'].endswith('/a')
+            # Dùng sai message_id giữa 2 tin bị từ chối STALE
+            (act, stale), = await send(button(new1, 'Sau')['callback_data'], mid=saved_mid)
+            assert act == 'answerCallbackQuery' and stale['text'] == messages.STALE
+
+            # Bật quyền dịch vụ cho /search: kiểm tra chạy bất đồng bộ + chống gọi trùng
+            app.bot_data['allow_services'] = True
+            from src.scheduler import CycleOutcome
+            done_event = asyncio.Event()
+
+            async def fake_run_once(*, trigger='manual'):
+                await done_event.wait()
+                return CycleOutcome(
+                    status='success', run_at=datetime(2026, 5, 12, 4, 0, tzinfo=timezone.utc),
+                    sources={'ITviec': 'ok', 'Glints': 'ok', 'CareerLink': 'ok', 'JobsGO': 'ok'},
+                    stats={'Collected': 8, 'Scored': 2}, new_count=0,
+                )
+
+            fake_sched = app.bot_data['scheduler']
+            fake_sched.run_once = fake_run_once
+            (_, started_msg), = await send('/search')
+            assert 'Đang tìm kiếm' in started_msg['text']
+            # Gọi /search lặp lại ngay lập tức khi lượt trước đang chạy -> bị chặn (busy)
+            (_, busy_msg), = await send('/search')
+            assert busy_msg['text'] == messages.SEARCH_BUSY
+            # Trong lúc /search chạy nền, lệnh /help vẫn phản hồi ngay (không bị block event loop)
+            (_, help_msg), = await send('/help')
+            assert '/search' in help_msg['text'] and '/status' in help_msg['text']
+            done_event.set()
+            for task in list(app.bot_data.get('bg_tasks') or ()):
+                await task
+            assert any('Không có công việc mới phù hợp' in p['text'] for a, p in calls if a == 'editMessageText')
+
+    asyncio.run(scenario())

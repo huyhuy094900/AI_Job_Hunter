@@ -68,6 +68,25 @@ def load_config(path: Path = Path(__file__).resolve().parents[1] / "config.yaml"
         terms = config.get(key)
         if not isinstance(terms, list) or not terms or not all(isinstance(t, str) and _words(t) for t in terms):
             raise ValueError(f"{key} phải là danh sách các cụm từ không rỗng")
+    sched = config.get("scheduler")
+    if sched is not None:
+        if not isinstance(sched, dict):
+            raise ValueError("scheduler phải là một đối tượng")
+        interval = sched.get("interval_hours", 72)
+        if type(interval) not in (int, float) or interval <= 0:
+            raise ValueError("scheduler.interval_hours phải là số dương")
+        limit = sched.get("score_limit", 15)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("scheduler.score_limit phải là số nguyên dương")
+        timeout = sched.get("run_timeout_seconds", 900)
+        if type(timeout) not in (int, float) or timeout <= 0:
+            raise ValueError("scheduler.run_timeout_seconds phải là số dương")
+        backoff = sched.get("retry_backoff_minutes", [60, 240])
+        if not isinstance(backoff, list) or not all(type(m) in (int, float) and m > 0 for m in backoff):
+            raise ValueError("scheduler.retry_backoff_minutes phải là danh sách số dương")
+        poll = sched.get("poll_check_seconds", 60)
+        if type(poll) not in (int, float) or poll <= 0:
+            raise ValueError("scheduler.poll_check_seconds phải là số dương")
     return config
 
 

@@ -1,5 +1,7 @@
+import json
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg
@@ -38,7 +40,7 @@ def _error_hint(exc: Exception, state: str | None) -> str:
     if state == "42501" or "permission denied for" in message:
         return "Thiếu quyền PostgreSQL. Kiểm tra USAGE trên schema và quyền trên bảng jobs."
     if state in ("42P01", "3F000"):
-        return "Không tìm thấy schema hoặc bảng job_hunter.jobs trong database này."
+        return "Không tìm thấy schema hoặc bảng trong job_hunter (kiểm tra schema.sql và sql/migrations/002_scheduler_state.sql)."
     if "tenant or user not found" in message:
         return "Pooler không nhận diện project hoặc user. Kiểm tra host và hậu tố project-ref của bot."
     if "circuit breaker" in message or "too many authentication" in message:
@@ -123,6 +125,38 @@ def list_qualified_jobs(since, today, threshold: float, ids: list[str] | None = 
         sql += ' and job_id = any(%s)'
         params += (ids,)
     return _query(sql + ' order by ai_score desc, job_id', params)
+
+
+def list_unnotified_qualified_jobs(since, today, threshold: float) -> list[dict]:
+    """Lấy cả tin mới chấm lẫn tin đã chấm trước đó nhưng chưa gửi Telegram thành công."""
+    return _query("""
+        select * from job_hunter.jobs
+        where scored_at is not null and notified_at is null
+          and eligible is true and ai_score between %s and 10
+          and posted_at between %s and %s
+          and (user_status is null or user_status = 'saved')
+        order by ai_score desc, job_id
+    """, (threshold, since, today))
+
+
+def count_queue_status(since, today, threshold: float) -> dict[str, int]:
+    rows = _query("""
+        select
+            count(*) filter (
+                where ready_for_scoring and scored_at is null
+                  and notified_at is null and user_status is null
+                  and posted_at between %s and %s
+            ) as pending_score,
+            count(*) filter (
+                where scored_at is not null and notified_at is null
+                  and eligible is true and ai_score between %s and 10
+                  and posted_at between %s and %s
+                  and (user_status is null or user_status = 'saved')
+            ) as pending_notify
+        from job_hunter.jobs
+    """, (since, today, threshold, since, today))
+    row = dict(rows[0]) if rows else {}
+    return {key: int(row.get(key) or 0) for key in ("pending_score", "pending_notify")}
 
 
 def list_pending_jobs(since, today) -> list[dict]:
@@ -228,3 +262,128 @@ def get_stats(threshold: float = 6.5) -> dict[str, int]:
     """, (threshold,))
     row = dict(rows[0]) if rows else {}
     return {key: int(row.get(key) or 0) for key in ("total", "qualified", "notified", "saved", "applied", "skipped")}
+
+
+def _decode_json_field(value, default):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return default
+        return decoded if isinstance(decoded, type(default)) else default
+    return value if isinstance(value, type(default)) else default
+
+
+def _normalize_state(row: dict | None) -> dict | None:
+    if not row:
+        return None
+    data = dict(row)
+    data["last_sources"] = _decode_json_field(data.get("last_sources"), {})
+    data["last_stats"] = _decode_json_field(data.get("last_stats"), {})
+    data["last_notified_ids"] = _decode_json_field(data.get("last_notified_ids"), [])
+    data["pending_notified_ids"] = _decode_json_field(data.get("pending_notified_ids"), [])
+    data["consecutive_failures"] = int(data.get("consecutive_failures") or 0)
+    return data
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _ensure_scheduler_row() -> None:
+    _query("insert into job_hunter.scheduler_state (id) values (1) on conflict (id) do nothing returning id")
+
+
+def get_scheduler_state() -> dict | None:
+    rows = _query("select * from job_hunter.scheduler_state where id = 1")
+    return _normalize_state(rows[0]) if rows else None
+
+
+def acquire_pipeline_lock(owner: str, *, now: datetime | None = None,
+                          stale_after: timedelta = timedelta(minutes=45)) -> bool:
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("owner không hợp lệ.")
+    now_utc = _utc(now or datetime.now(timezone.utc))
+    stale_before = now_utc - stale_after
+    _ensure_scheduler_row()
+    return bool(_query("""
+        update job_hunter.scheduler_state
+        set lock_owner = %s, locked_at = %s, updated_at = %s
+        where id = 1 and (lock_owner is null or locked_at is null or locked_at < %s)
+        returning id
+    """, (owner.strip(), now_utc, now_utc, stale_before)))
+
+
+def release_pipeline_lock(owner: str, *, now: datetime | None = None) -> bool:
+    now_utc = _utc(now or datetime.now(timezone.utc))
+    return bool(_query("""
+        update job_hunter.scheduler_state
+        set lock_owner = null, locked_at = null, updated_at = %s
+        where id = 1 and lock_owner = %s
+        returning id
+    """, (now_utc, owner)))
+
+
+def save_scheduler_run(*, last_run_at: datetime, last_run_status: str, last_run_error: str | None,
+                       last_success_at: datetime | None, next_run_at: datetime,
+                       consecutive_failures: int, last_sources: dict, last_stats: dict,
+                       now: datetime | None = None) -> dict:
+    if last_run_status not in ("success", "partial", "failed"):
+        raise ValueError("Trạng thái chạy scheduler không hợp lệ.")
+    now_utc = _utc(now or last_run_at)
+    _ensure_scheduler_row()
+    rows = _query("""
+        update job_hunter.scheduler_state set
+            last_run_at = %s,
+            last_run_status = %s,
+            last_run_error = %s,
+            last_success_at = coalesce(%s, last_success_at),
+            next_run_at = %s,
+            consecutive_failures = %s,
+            last_sources = %s,
+            last_stats = %s,
+            updated_at = %s
+        where id = 1
+        returning *
+    """, (
+        _utc(last_run_at),
+        last_run_status,
+        last_run_error,
+        _utc(last_success_at),
+        _utc(next_run_at),
+        max(0, int(consecutive_failures)),
+        json.dumps(last_sources, ensure_ascii=False),
+        json.dumps(last_stats, ensure_ascii=False),
+        now_utc,
+    ))
+    return _normalize_state(rows[0])
+
+
+def save_notification_state(*, notified_at: datetime | None, notified_ids: list[str] | None,
+                            pending_ids: list[str], now: datetime | None = None) -> None:
+    now_utc = _utc(now or datetime.now(timezone.utc))
+    _ensure_scheduler_row()
+    if notified_at is not None and notified_ids is not None:
+        _query("""
+            update job_hunter.scheduler_state set
+                last_notification_at = %s,
+                last_notified_ids = %s,
+                pending_notified_ids = %s,
+                updated_at = %s
+            where id = 1
+            returning id
+        """, (_utc(notified_at), list(notified_ids), list(pending_ids), now_utc))
+    else:
+        _query("""
+            update job_hunter.scheduler_state set
+                pending_notified_ids = %s,
+                updated_at = %s
+            where id = 1
+            returning id
+        """, (list(pending_ids), now_utc))

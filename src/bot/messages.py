@@ -13,10 +13,12 @@ except ZoneInfoNotFoundError:
 
 HELP = (
     '🤖 AI JOB HUNTER\n\n'
-    '/jobs — Xem kết quả tìm việc mới nhất.\n'
+    '/jobs — Xem kết quả tìm việc đã lưu.\n'
     '/saved — Xem công việc đã lưu.\n'
     '/applied — Xem lịch sử đã ứng tuyển.\n'
     '/stats — Xem thống kê tìm việc.\n'
+    '/search — Chủ động tìm việc mới ngay (khi đã bật quyền dịch vụ).\n'
+    '/status — Xem trạng thái bot, scheduler và các nguồn tuyển dụng.\n'
     '/help — Hướng dẫn sử dụng.\n'
     '/start — Bắt đầu.\n\n'
     'Dùng ◀️ và ▶️ để chuyển trang. Mở liên kết không tự ứng tuyển.\n'
@@ -33,6 +35,34 @@ EMPTY_SAVED = '⭐ Bạn chưa lưu công việc nào.'
 EMPTY_APPLIED = '✅ Bạn chưa đánh dấu ứng tuyển công việc nào.'
 NO_JD = 'Tin này chưa có nội dung JD chi tiết.'
 CACHE_EXPIRED = 'Nội dung không còn trong bộ nhớ đệm. Hãy chọn chức năng để tạo lại.'
+SEARCH_DISABLED = (
+    'Chức năng /search đang tắt. Khởi động bot với cờ --confirm-services '
+    'khi bạn đồng ý chạy tìm việc thật (collector, Gemini và Supabase).'
+)
+SEARCH_BUSY = '⏳ Đang có một lượt tìm kiếm chạy (scheduler, /search hoặc CLI). Dùng /status để theo dõi.'
+SEARCH_STARTED = (
+    '🔍 <b>Đang tìm kiếm công việc mới...</b>\n'
+    'Hệ thống đang thu thập từ các nguồn đã bật, chấm điểm Gemini và lưu Supabase.\n'
+    'Bạn vẫn có thể dùng các lệnh khác trong lúc chờ.'
+)
+DB_MARK_WARN = (
+    '⚠️ Đã gửi thông báo công việc mới, nhưng tạm thời chưa ghi được notified_at vào Supabase. '
+    'Hệ thống đã lưu danh sách chờ cục bộ và sẽ tự đồng bộ lại khi database kết nối lại.'
+)
+
+SOURCE_ORDER = ('ITviec', 'Glints', 'CareerLink', 'JobsGO')
+SOURCE_STATUS_LABELS = {
+    'ok': '✅ Hoạt động bình thường',
+    'empty': 'ℹ️ Không có tin mới',
+    'partial': '⚠️ Một phần (hết ngân sách request hoặc bị dừng sớm)',
+    'error': '❌ Lỗi truy cập',
+    'disabled': '⏸️ Đang tắt',
+}
+RUN_STATUS_LABELS = {
+    'success': '✅ Thành công',
+    'partial': '⚠️ Một phần (partial)',
+    'failed': '❌ Thất bại',
+}
 
 KIND_LABELS = {
     'cover_letter': '📝 Cover Letter',
@@ -45,7 +75,7 @@ LANG_LABELS = {
 }
 
 
-def format_applied_at(value) -> str:
+def format_vn_time(value) -> str:
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -64,6 +94,9 @@ def format_applied_at(value) -> str:
         dt = dt.replace(tzinfo=timezone.utc)
     local = dt.astimezone(VN_TZ)
     return f'{local:%d/%m/%Y %H:%M} (GMT+7)'
+
+
+format_applied_at = format_vn_time
 
 
 def summary(collected, count, highest, partial):
@@ -301,3 +334,123 @@ def assistant_copyable_chunks(generated: GeneratedContent) -> list[str]:
         suffix = f' ({idx + 1}/{total})' if total > 1 else ''
         chunks.append(f'<b>{title}{suffix}</b>\n<pre>{escape(part, quote=False)}</pre>')
     return chunks
+
+
+def _source_lines(sources: dict | None) -> str:
+    mapping = sources if isinstance(sources, dict) else {}
+    lines = []
+    for name in SOURCE_ORDER:
+        raw = mapping.get(name)
+        label = SOURCE_STATUS_LABELS.get(raw, '—')
+        lines.append(f'{name}: {label}')
+    return '\n'.join(lines)
+
+
+def auto_digest(*, run_at, collected, scored, new_count, highest, sources, status):
+    total = collected if collected is not None else '—'
+    evaluated = scored if scored is not None else '—'
+    score_text = f'{highest:g}/10' if highest is not None else '—'
+    text = (
+        '🤖 <b>AI JOB HUNTER</b>\n\n'
+        f'📅 Thời gian tìm kiếm: {format_vn_time(run_at)}\n'
+        '📍 Hà Nội\n'
+        '🎯 AI / Machine Learning\n'
+        '🎓 Intern &amp; Fresher\n\n'
+        f'🔍 Đã thu thập: {total}\n'
+        f'🧠 Đã đánh giá: {evaluated}\n'
+        f'✅ Công việc mới phù hợp: {new_count}\n'
+        f'⭐ Điểm cao nhất: {score_text}\n\n'
+        '<b>Trạng thái từng nguồn:</b>\n'
+        f'{_source_lines(sources)}'
+    )
+    if status == 'partial':
+        text += '\n\n⚠️ Lượt chạy chưa đầy đủ (partial): một số nguồn lỗi, bị dừng sớm hoặc còn tin chờ chấm.'
+    return text
+
+
+def search_result_summary(outcome):
+    if outcome.status == 'busy':
+        return SEARCH_BUSY
+    if outcome.status in ('failed', 'error'):
+        reason = escape(outcome.error or 'Lượt tìm kiếm thất bại.', quote=False)
+        text = f'❌ <b>Tìm kiếm thất bại</b>\n\nLý do: {reason}'
+        if outcome.sources:
+            text += f'\n\n<b>Trạng thái từng nguồn:</b>\n{_source_lines(outcome.sources)}'
+        if outcome.next_run_at:
+            text += f'\n\n⏭️ Lần chạy tự động tiếp theo: {format_vn_time(outcome.next_run_at)}'
+        return text
+    if outcome.new_count == 0:
+        text = (
+            '🤖 <b>AI JOB HUNTER — KẾT QUẢ /search</b>\n\n'
+            f'📅 Thời gian: {format_vn_time(outcome.run_at)}\n'
+            f'🔍 Đã thu thập: {outcome.stats.get("Collected", 0)}\n'
+            f'🧠 Đã đánh giá: {outcome.stats.get("Scored", 0)}\n'
+            '✅ Công việc mới phù hợp: 0\n\n'
+            '<b>Trạng thái từng nguồn:</b>\n'
+            f'{_source_lines(outcome.sources)}\n\n'
+            'Không có công việc mới phù hợp chưa thông báo.'
+        )
+        if outcome.status == 'partial':
+            text += '\n⚠️ Kết quả chưa đầy đủ (partial).'
+        return text
+    if outcome.notify_status == 'failed':
+        return (
+            f'⚠️ Đã tìm thấy <b>{outcome.new_count}</b> công việc mới phù hợp nhưng gửi bản tin Telegram thất bại. '
+            'Các tin vẫn ở trạng thái chưa thông báo và sẽ được gửi lại mà không gọi lại Gemini.'
+        )
+    if outcome.notify_status == 'db_mark_failed':
+        return DB_MARK_WARN
+    return f'✅ Hoàn tất tìm kiếm: đã gửi bản tin gồm <b>{outcome.new_count}</b> công việc mới phù hợp bên dưới.'
+
+
+def scheduler_error(outcome):
+    reason = escape(outcome.error or 'Không hoàn tất được lượt tìm kiếm định kỳ.', quote=False)
+    text = f'⚠️ <b>Lượt tìm kiếm tự động gặp lỗi</b>\n\nLý do: {reason}'
+    if outcome.next_run_at:
+        text += f'\n⏭️ Lần thử/chạy tiếp theo: {format_vn_time(outcome.next_run_at)}'
+    return text
+
+
+def status_report(*, scheduler_enabled: bool, allow_services: bool, interval_hours,
+                  score_limit: int, active_sources: list[str], is_running: bool,
+                  state: dict | None, queue: dict[str, int] | None,
+                  migration_missing: bool = False):
+    sched_text = (
+        f'✅ Đang bật (mỗi {interval_hours:g} giờ, giới hạn {score_limit} tin AI/lượt)'
+        if scheduler_enabled else '⏸️ Đang tắt (chạy --schedule --confirm-services để bật)'
+    )
+    service_text = '✅ Đã cấp phép (--confirm-services)' if allow_services else '🔒 Đang tắt'
+    sources_text = ', '.join(active_sources) if active_sources else 'Không có nguồn nào bật'
+    last_run = format_vn_time(state.get('last_run_at')) if state else 'Chưa có'
+    last_status = RUN_STATUS_LABELS.get((state or {}).get('last_run_status'), '—')
+    last_success = format_vn_time(state.get('last_success_at')) if state else 'Chưa có'
+    next_run = (
+        format_vn_time(state.get('next_run_at'))
+        if scheduler_enabled and state and state.get('next_run_at')
+        else ('Chạy bù khi đến lượt' if scheduler_enabled else 'Chưa bật')
+    )
+    last_new = (state or {}).get('last_stats', {}).get('Qualified', '—')
+    p_score = queue['pending_score'] if queue else '—'
+    p_notify = queue['pending_notify'] if queue else '—'
+    lines = [
+        '📊 <b>TRẠNG THÁI HỆ THỐNG</b>',
+        '',
+        '🤖 Bot Telegram: ✅ Đang hoạt động (polling)',
+        f'🔐 Quyền dịch vụ thật: {service_text}',
+        f'⏰ Scheduler: {sched_text}',
+        f'🔄 Đang tìm việc: {"Có" if is_running else "Không"}',
+        f'🌐 Nguồn đang bật: {escape(sources_text, quote=False)}',
+        '',
+        f'🕒 Lần chạy gần nhất: {last_run} ({last_status})',
+        f'✅ Thành công gần nhất: {last_success}',
+        f'⏭️ Chạy tự động tiếp theo: {next_run}',
+        f'🆕 Job mới đạt chuẩn (lần gần nhất): {last_new}',
+        f'⏳ Chờ chấm AI: {p_score} · Chờ gửi thông báo: {p_notify}',
+    ]
+    if state and state.get('last_sources'):
+        lines.extend(['', '<b>Trạng thái từng nguồn (lần gần nhất):</b>', _source_lines(state['last_sources'])])
+    if state and state.get('last_run_status') == 'failed' and state.get('last_run_error'):
+        lines.append(f'\n⚠️ Lỗi gần nhất: {escape(str(state["last_run_error"]), quote=False)}')
+    if migration_missing:
+        lines.append('\n⚠️ Chưa có bảng job_hunter.scheduler_state — hãy chạy sql/migrations/002_scheduler_state.sql.')
+    return '\n'.join(lines)

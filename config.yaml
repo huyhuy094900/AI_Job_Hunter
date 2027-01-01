@@ -1,6 +1,13 @@
 {
   "max_age_days": 30,
   "score_threshold": 6.5,
+  "scheduler": {
+    "interval_hours": 72,
+    "score_limit": 15,
+    "run_timeout_seconds": 900,
+    "retry_backoff_minutes": [60, 240],
+    "poll_check_seconds": 60
+  },
   "locations": ["Hà Nội", "Ha Noi", "Hanoi"],
   "search_keywords": [
     "AI", "Machine Learning", "Deep Learning", "Generative AI", "LLM", "NLP", "Computer Vision"

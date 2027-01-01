@@ -7,6 +7,10 @@ def open_list(key):
     return InlineKeyboardMarkup([[Button('📋 Xem danh sách công việc', callback_data=f'{key}:go:0')]])
 
 
+def open_new_jobs(key):
+    return InlineKeyboardMarkup([[Button('📋 Xem công việc mới', callback_data=f'{key}:go:0')]])
+
+
 def _navigation(prefix, index, count):
     key = prefix.split(':', 1)[0]
     row = []

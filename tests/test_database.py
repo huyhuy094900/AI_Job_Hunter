@@ -3,7 +3,7 @@ import sqlite3
 import traceback
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import psycopg
@@ -47,10 +47,27 @@ def memory(monkeypatch):
             scored_at text, notified_at text, user_status text, applied_at text
         )
     """)
+    with_db.execute("""
+        create table job_hunter.scheduler_state (
+            id integer primary key,
+            lock_owner text, locked_at text,
+            last_run_at text, last_run_status text, last_run_error text,
+            last_success_at text, next_run_at text,
+            consecutive_failures integer default 0,
+            last_sources text default '{}', last_stats text default '{}',
+            last_notification_at text,
+            last_notified_ids text default '[]', pending_notified_ids text default '[]',
+            updated_at text default current_timestamp
+        )
+    """)
 
     def execute(sql, params):
-        values = [json.dumps(v) if isinstance(v, list) else v.isoformat() if isinstance(v, date) else v
-                  for v in params]
+        values = [
+            json.dumps(v) if isinstance(v, list)
+            else v.isoformat() if isinstance(v, (date, datetime))
+            else v
+            for v in params
+        ]
         return with_db.execute(sql.replace("%s", "?"), values)
 
     connection = Mock(execute=execute)
@@ -325,3 +342,65 @@ def test_pipeline_cannot_overwrite_user_status(memory):
     assert not db.save_ai_result(key, 9.5, "Ghi đè", ["Python"], [], eligible=True)
     assert db.get_job(key)["user_status"] == "skipped"
     assert db.get_job(key)["scored_at"] is None
+
+
+def test_unnotified_query_queue_counts_and_scheduler_state_lock(memory):
+    for key, score, eligible, notified, status in [
+        ("a", 8.5, True, False, None),       # đạt chuẩn, chưa thông báo
+        ("b", 9.0, True, False, "saved"),    # đạt chuẩn, saved, chưa thông báo
+        ("c", 9.5, True, True, None),        # đã thông báo -> loại
+        ("d", 9.0, True, False, "skipped"),  # skipped -> loại
+        ("e", 9.0, True, False, "applied"),  # applied -> loại
+        ("f", 6.4, True, False, None),       # dưới ngưỡng -> loại
+        ("g", 9.0, False, False, None),      # không eligible -> loại
+    ]:
+        job = replace(JOB, source_job_id=key)
+        db.upsert_job(job)
+        db.save_ai_result(job.job_id, score, "Đánh giá", ["Python"], [], eligible=eligible)
+        if notified:
+            db.mark_notified(job.job_id)
+        if status == "saved":
+            db.save_job(job.job_id)
+        elif status == "skipped":
+            db.skip_job(job.job_id)
+        elif status == "applied":
+            db.mark_applied(job.job_id)
+    # Thêm 1 tin đang chờ chấm điểm AI
+    db.upsert_job(replace(JOB, source_job_id="wait-1"), ready_for_scoring=True)
+
+    unnotified = db.list_unnotified_qualified_jobs(JOB.posted_at, JOB.posted_at, 6.5)
+    assert [r["source_job_id"] for r in unnotified] == ["b", "a"]
+    assert db.count_queue_status(JOB.posted_at, JOB.posted_at, 6.5) == {
+        "pending_score": 1, "pending_notify": 2,
+    }
+
+    # Khóa chống chạy trùng cross-process + hết hạn khóa treo
+    t0 = datetime(2026, 5, 12, 10, 0, tzinfo=timezone.utc)
+    assert db.acquire_pipeline_lock("sched:1", now=t0)
+    assert not db.acquire_pipeline_lock("cli:2", now=t0 + timedelta(minutes=10))
+    assert not db.release_pipeline_lock("cli:2", now=t0 + timedelta(minutes=11))
+    assert db.acquire_pipeline_lock("cli:2", now=t0 + timedelta(minutes=50))
+    assert db.release_pipeline_lock("cli:2", now=t0 + timedelta(minutes=51))
+
+    # Lưu trạng thái chạy: failure không xóa last_success_at cũ
+    t1 = t0 + timedelta(hours=1)
+    db.save_scheduler_run(
+        last_run_at=t1, last_run_status="success", last_run_error=None,
+        last_success_at=t1, next_run_at=t1 + timedelta(hours=72),
+        consecutive_failures=0, last_sources={"ITviec": "ok"}, last_stats={"Collected": 10},
+        now=t1,
+    )
+    t2 = t1 + timedelta(hours=72)
+    db.save_scheduler_run(
+        last_run_at=t2, last_run_status="failed", last_run_error="Lỗi mạng",
+        last_success_at=None, next_run_at=t2 + timedelta(hours=1),
+        consecutive_failures=1, last_sources={"ITviec": "error"}, last_stats={},
+        now=t2,
+    )
+    state = db.get_scheduler_state()
+    assert state["last_run_status"] == "failed" and state["consecutive_failures"] == 1
+    assert state["last_success_at"] == t1.isoformat()
+    assert state["last_sources"] == {"ITviec": "error"}
+    db.save_notification_state(notified_at=t2, notified_ids=["itviec:a"], pending_ids=["itviec:b"], now=t2)
+    state2 = db.get_scheduler_state()
+    assert state2["last_notified_ids"] == ["itviec:a"] and state2["pending_notified_ids"] == ["itviec:b"]

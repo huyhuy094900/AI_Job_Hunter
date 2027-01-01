@@ -206,7 +206,13 @@ def _collect(source: str, config: dict, today: date) -> int:
 def main():
     parser = argparse.ArgumentParser(description="Tạo hồ sơ, thu thập và lọc tin tuyển dụng.")
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("bot", help="Chạy bot Telegram cá nhân bằng polling")
+    bot_cmd = commands.add_parser("bot", help="Chạy bot Telegram cá nhân bằng polling")
+    bot_cmd.add_argument("--schedule", action="store_true",
+                         help="Bật lịch tìm việc tự động mỗi 72 giờ (cần --confirm-services)")
+    bot_cmd.add_argument("--confirm-services", action="store_true",
+                         help="Cho phép /search và scheduler gọi nguồn đã duyệt, Gemini và Supabase")
+    bot_cmd.add_argument("--limit", type=int, default=None,
+                         help="Ghi đè giới hạn số tin chấm mới mỗi lượt tự động/thủ công")
     run = commands.add_parser("run", help="Tìm, đánh giá và lưu tin, không gửi Telegram")
     run.add_argument("--limit", type=int, default=30, help="Số tin chấm mới tối đa (mặc định 30)")
     mode = run.add_mutually_exclusive_group()
@@ -234,7 +240,7 @@ def main():
     if args.command == "bot":
         try:
             from src.bot.handlers import run_bot
-            run_bot()
+            run_bot(schedule=args.schedule, confirm_services=args.confirm_services, limit=args.limit)
         except ImportError:
             raise SystemExit("Thiếu thư viện. Cài đặt từ requirements.txt.") from None
         except (ValueError, RuntimeError) as exc:
@@ -256,21 +262,70 @@ def main():
     try:
         config = load_config()
         if args.command == "run":
-            from src.pipeline import run_pipeline, save_summary
+            import os
+            import secrets
+            from src import database, scheduler as sched
+            from src.pipeline import METRICS, run_pipeline, save_summary
+
+            lock_owner = None
+            if not args.mock and args.confirm_services:
+                candidate = f"cli:{os.getpid()}:{secrets.token_hex(4)}"
+                try:
+                    acquired = database.acquire_pipeline_lock(candidate, now=sched.utc_now())
+                except RuntimeError as exc:
+                    if "42P01" in str(exc) or "3F000" in str(exc):
+                        print("Cảnh báo: chưa có bảng job_hunter.scheduler_state; hãy chạy sql/migrations/002_scheduler_state.sql.",
+                              file=sys.stderr)
+                        acquired = None
+                    else:
+                        raise SystemExit(f"Pipeline dừng: {exc}") from None
+                if acquired is False:
+                    raise SystemExit("Pipeline dừng: đang có lượt tìm việc khác chạy (scheduler hoặc /search).")
+                if acquired is True:
+                    lock_owner = candidate
 
             try:
-                result = run_pipeline(config, today=args.as_of, mock=args.mock, limit=args.limit,
-                                      confirm_services=args.confirm_services)
-            except (RuntimeError, ValueError, OSError) as exc:
-                raise SystemExit(f"Pipeline dừng: {exc}") from None
-            for job, match in result.ready:
-                print(f"{match.score:g}/10 | {job.job_id} | {job.title} | {job.company or '—'} | {job.url}")
-            if result.stats['Attempted'] > 0 and result.stats['Failed'] == result.stats['Attempted']:
-                print('Gemini: toàn bộ lượt chấm mới thất bại. Tin vẫn chờ chấm lại.', file=sys.stderr)
-                return 1
-            if result.available and not args.mock:
-                save_summary(result)
-            return 0 if result.available else 1
+                try:
+                    result = run_pipeline(config, today=args.as_of, mock=args.mock, limit=args.limit,
+                                          confirm_services=args.confirm_services)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    raise SystemExit(f"Pipeline dừng: {exc}") from None
+                for job, match in result.ready:
+                    print(f"{match.score:g}/10 | {job.job_id} | {job.title} | {job.company or '—'} | {job.url}")
+                run_status, run_error = sched.classify_run(result)
+                if lock_owner is not None:
+                    now_utc = sched.utc_now()
+                    try:
+                        prev = database.get_scheduler_state()
+                        prev_failures = int((prev or {}).get("consecutive_failures") or 0)
+                        next_run, failures = sched.compute_next_run(
+                            now_utc, run_status, prev_failures, sched.scheduler_config(config),
+                        )
+                        database.save_scheduler_run(
+                            last_run_at=now_utc,
+                            last_run_status=run_status,
+                            last_run_error=run_error,
+                            last_success_at=now_utc if run_status == "success" else None,
+                            next_run_at=next_run,
+                            consecutive_failures=failures,
+                            last_sources=dict(result.sources),
+                            last_stats={k: int(result.stats.get(k, 0)) for k in METRICS},
+                            now=now_utc,
+                        )
+                    except (RuntimeError, OSError, ValueError):
+                        pass
+                if result.stats['Attempted'] > 0 and result.stats['Failed'] == result.stats['Attempted']:
+                    print('Gemini: toàn bộ lượt chấm mới thất bại. Tin vẫn chờ chấm lại.', file=sys.stderr)
+                    return 1
+                if run_status in ("success", "partial") and not args.mock:
+                    save_summary(result)
+                return 0 if result.available else 1
+            finally:
+                if lock_owner is not None:
+                    try:
+                        database.release_pipeline_lock(lock_owner, now=sched.utc_now())
+                    except (RuntimeError, OSError, ValueError):
+                        pass
         if args.command == "probe":
             return _probe(args.source, config)
         if args.command == "collect":

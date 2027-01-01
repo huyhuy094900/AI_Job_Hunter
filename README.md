@@ -2,28 +2,65 @@
 
 ## Project Overview
 
-A Python CLI for finding **AI and machine learning internships and fresher roles in Hanoi**. It explains why a listing passes or fails the filters and can extract a structured profile from a PDF resume. The two workflows run independently. The user decides where to apply and submits applications manually.
+**AI Job Hunter** is a personal, single-user Python assistant for discovering, filtering, evaluating, and tracking **AI / Machine Learning Intern and Fresher** roles in **Hanoi**.
 
-## Current Features
+The system collects postings from approved Vietnamese tech job boards, applies strict rule-based filters, scores eligible listings against a structured candidate profile using **Google Gemini**, stores jobs and decisions in **Supabase PostgreSQL**, and delivers interactive job management and on-demand application drafting through a private **Telegram Bot**. The user always makes the final decision and submits every application manually.
 
-- Normalize listings from ITviec, Glints, CareerLink and JobsGO (while preserving historical TopDev rows), deduplicate by source and posting ID, and flag missing or conflicting information.
-- Check location, role, seniority and posting age. Explicit experience requirements can disqualify a listing even if the title says “Intern”.
-- Extract a resume with Gemini Structured Output. Validate the response with Pydantic before atomically replacing the local profile.
-- Store job records and user decisions through a PostgreSQL module. Updating a listing preserves saved, skipped and applied states.
+## Features
+
+- **Multi-source collection & parsing**: Supports **ITviec, Glints, CareerLink, and JobsGO** (with historical **TopDev** records preserved in the database). Collectors enforce `robots.txt`, rate limits, and per-source request budgets (`max_requests: 30`); parsers process supplied HTML/JSON-LD/Next.js data without executing JavaScript.
+- **Deterministic mandatory filtering**: Enforces Hanoi location, AI/ML role match, Intern/Fresher seniority (catching explicit experience requirements inside JDs), valid posting age (≤ 30 days), and complete job descriptions before scoring.
+- **Gemini Resume Parser & Job Matcher**: Extracts a privacy-scrubbed structured profile (`data/profile.json`) from a local PDF resume using Pydantic-validated structured output, then scores eligible JDs from `0–10` with a hard `6.5` threshold and `eligible=true` gate.
+- **Interactive Telegram Job Tracker**: Owner-only private chat bot with pagination, multi-page JD viewer, validated source apply links, **Save / Unsave**, **Skip**, two-step **Mark as Applied** (immutable `applied_at` displayed in `Asia/Ho_Chi_Minh`), `/saved`, `/applied`, and SQL-aggregated `/stats`.
+- **On-Demand AI Application Assistant**: Generates tailored **Cover Letters**, **Application Emails** (separate Subject & Body), and **CV Tailoring Suggestions** in Vietnamese or English *only* when explicitly requested from `/jobs` or `/saved`, backed by a bounded in-memory LRU cache and opt-in copyable drafts.
+- **72-Hour Persistent Scheduler & Notifications**: Opt-in UTC scheduler integrated with Telegram polling, cross-process PostgreSQL locking (preventing collisions between scheduler, `/search`, and CLI `run`), missed-schedule single catch-up, bounded failure backoff, and automatic digest notifications for newly matched and previously unnotified jobs.
 
 ## Architecture
 
-| Component | Responsibility |
+```text
+72h Scheduler / /search / CLI run
+   │
+   ▼
+Collectors (ITviec, Glints, CareerLink, JobsGO) ──▶ Pure HTML/JSON-LD Parsers
+   │
+   ▼
+Deduplication & Mandatory Rule Filters (Hanoi · AI/ML · Intern/Fresher · ≤30d · Full JD)
+   │
+   ▼
+Gemini Structured Matching (data/profile.json vs JD, score ≥ 6.5 & eligible=true)
+   │
+   ▼
+Supabase PostgreSQL (job_hunter.jobs & job_hunter.scheduler_state with RLS)
+   │
+   ▼
+Private Telegram Bot (Auto Digest · /jobs · /saved · /applied · /stats · /search · /status)
+   │
+   ▼
+User Decisions (Save / Skip / Open URL / Confirm Applied / On-Demand AI Drafts)
+```
+
+| Module | Responsibility |
 | --- | --- |
-| [CLI](main.py) | Selects a command or runs the offline demo. |
-| [Collectors](src/collectors/) and [parsers](src/parsers/) | Collectors handle access checks and HTTP limits. Parsers read supplied HTML, embedded Next.js data and JSON-LD without network access or JavaScript execution. |
-| [Models](src/models.py) and [filters](src/filters.py) | Normalize each `Job`, filter listings, then check the detailed description and experience requirements. |
-| [Gemini client](src/ai/gemini.py) and [resume parser](src/ai/resume_parser.py) | Send a PDF on request, validate the result and save `data/profile.json` locally. |
-| [Database](src/database.py) | Provides job storage and status operations independently of the CLI. |
+| [main.py](main.py) | CLI entry point (`profile`, `collect`, `run`, `bot`, `probe`, offline fixture inspection). |
+| [src/collectors/](src/collectors/) & [src/parsers/](src/parsers/) | Per-source HTTP collectors (rate limits, `robots.txt`) and pure offline HTML/JSON-LD parsers. |
+| [src/models.py](src/models.py) & [src/filters.py](src/filters.py) | `Job` normalization, config validation, mandatory role/location/level/age/JD filters. |
+| [src/ai/gemini.py](src/ai/gemini.py) | Shared Gemini Developer API client (`generate_json`, timeout/error normalization). |
+| [src/ai/resume_parser.py](src/ai/resume_parser.py) | PDF validation and structured extraction to `data/profile.json` (strips contact info). |
+| [src/ai/job_matcher.py](src/ai/job_matcher.py) | Batched Gemini matching with local hash cache and strict Pydantic validation. |
+| [src/ai/application_assistant.py](src/ai/application_assistant.py) | On-demand Cover Letter, Email, and CV Suggestions with LRU cache & prompt-injection guards. |
+| [src/database.py](src/database.py) | Supabase PostgreSQL queries, tracker mutations, aggregate stats, and scheduler locks/state. |
+| [src/pipeline.py](src/pipeline.py) | Single search run orchestration (live or fully offline `--mock` mode). |
+| [src/scheduler.py](src/scheduler.py) | Exact 72-hour UTC scheduler, cross-process locking, outcome classification, and notification recovery. |
+| [src/bot/](src/bot/) | Telegram command/callback handlers, inline keyboards, HTML message formatters, and multi-view isolation. |
 
 ## Tech Stack
 
-Python 3.12 · Beautiful Soup · Google GenAI SDK · Pydantic · PDFium · Supabase PostgreSQL · Psycopg · pytest
+- **Language & Runtime**: Python 3.12 (`asyncio`, `zoneinfo`)
+- **AI**: Google GenAI SDK (`google-genai`), Gemini Structured Output, Pydantic v2
+- **Parsing & PDF**: Beautiful Soup 4, PyPDFium2
+- **Database**: Supabase PostgreSQL, `psycopg` v3 (TLS `verify-full`, Row Level Security)
+- **Bot Interface**: `python-telegram-bot` v22.8 (local polling)
+- **Testing**: `pytest`
 
 ## Installation
 
@@ -33,105 +70,104 @@ From the repository root on macOS or Linux:
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python main.py --as-of 2026-05-12
 ```
 
-The demo uses 18 synthetic listings and needs no credentials. The fixed date keeps the sample jobs within the age window. Without `--as-of`, the CLI uses today's date.
+Verify the offline demo (18 synthetic listings, no credentials required):
 
-## Configuration
+```sh
+python main.py --as-of 2026-05-12
+python main.py run --mock
+```
 
-[config.yaml](config.yaml) uses JSON syntax, a subset of YAML 1.2. It defines search keywords, allowed and excluded roles and levels, and a 30-day age limit. The matcher applies `score_threshold` (6.5 by default) only after mandatory conditions pass. It never overrides the initial filters.
+## Environment Variables
 
-For optional services, create a local environment file **without overwriting an existing one**:
+Create a local `.env` without overwriting an existing file:
 
 ```sh
 (umask 077; test -e .env || cp .env.example .env)
 ```
 
-Environment variables override `.env`. Keep secrets out of Git, shell commands and logs. Store real resumes and profiles in `data/`, not in `tests/fixtures/`.
+| Variable | Purpose |
+| --- | --- |
+| `GEMINI_API_KEY` | Google AI Studio API key restricted to the Gemini API. |
+| `GEMINI_MODEL` | Gemini model ID (default: `gemini-3.1-flash-lite`). |
+| `SUPABASE_DB_HOST` | Supabase Session Pooler or direct PostgreSQL hostname (port 5432). |
+| `SUPABASE_DB_USER` | Least-privilege bot role (`job_hunter_bot.<project-ref>` for pooler, `job_hunter_bot` direct). |
+| `SUPABASE_DB_PASSWORD` | Dedicated password for `job_hunter_bot` (never use the admin password). |
+| `TELEGRAM_BOT_TOKEN` | Bot token from `@BotFather`. |
+| `TELEGRAM_USER_ID` | Owner's numeric Telegram user ID. |
+| `TELEGRAM_CHAT_ID` | Owner's private chat ID with the bot. |
+| `TELEGRAM_ENABLED` | Must be `true` to start Telegram polling (defaults to `false`). Does **not** enable the scheduler on its own. |
 
-### Gemini (resume extraction and matching)
+Environment variables override `.env`. Never commit `.env`, `private/`, or `data/`.
 
-Create a key in [Google AI Studio](https://aistudio.google.com/apikey), restrict it to the Gemini API and set `GEMINI_API_KEY` in `.env`. `GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. Choose a model that supports both PDF input and structured output.
+## Supabase Setup & Migrations
 
-**The entire PDF is sent to Google**, including details omitted from the output. Use a synthetic or redacted resume on the free tier, where content may be reviewed or used for product improvement. Paid requests can incur token charges and may be logged for abuse monitoring. Review [terms](https://aistudio.google.com/docs/terms) and [pricing](https://aistudio.google.com/docs/pricing) before sending a document.
+1. **Fresh project**: Review and execute [sql/schema.sql](sql/schema.sql) once in the Supabase SQL Editor. It creates the restricted `job_hunter_bot` role, `job_hunter.jobs`, `job_hunter.scheduler_state`, RLS policies, and least-privilege grants (no `DELETE` or `TRUNCATE`).
+2. **Existing database upgrades** (run once in order, never reset or drop existing data):
+   - [sql/migrations/001_add_sources.sql](sql/migrations/001_add_sources.sql): expands `jobs_source_check` to allow `Glints`, `CareerLink`, and `JobsGO` while preserving `ITviec` and historical `TopDev` rows.
+   - [sql/migrations/002_scheduler_state.sql](sql/migrations/002_scheduler_state.sql): adds the singleton `job_hunter.scheduler_state` table (RLS + `SELECT`/`INSERT`/`UPDATE` grants for `job_hunter_bot`) for persistent 72-hour schedules, cross-process locks, and notification recovery.
+3. **Set bot password** via `psql` as admin using `\password job_hunter_bot` (never hardcode passwords in SQL Editor).
+4. **TLS verification**: Keep `sslmode=verify-full`. The Session Pooler uses system CA roots by default; direct connections require `private/supabase-ca.crt`.
 
-### Supabase (optional, not required for the CLI or tests)
+## Gemini Setup
 
-1. Create a [Supabase project](https://supabase.com/dashboard). Review [sql/schema.sql](sql/schema.sql) and run it once in the SQL Editor on a fresh project. It creates the restricted `job_hunter_bot` role, `job_hunter.jobs` and row-level security policies. Stop if those objects already exist.
-2. In **Connect**, use the session pooler or direct PostgreSQL connection on port 5432. Download the project CA certificate to `private/supabase-ca.crt` for direct connections. The session pooler can also use system roots. Keep `sslmode=verify-full`.
-3. Use `psql` as an administrator to set a separate bot password with `\password job_hunter_bot`. For example, with the session pooler and libpq 16+, replace the placeholders and enter the admin password at the prompt:
+1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey) restricted to the Gemini API and add it to `.env`.
+2. **Resume extraction sends the entire PDF to Google** once when you run `python main.py profile --resume data/resume.pdf`. Subsequent matching and AI Assistant requests only send the privacy-scrubbed `data/profile.json` (contact info stripped) and the selected JD — PDFs are never re-parsed per job.
+3. Review Google AI Studio [terms](https://aistudio.google.com/docs/terms) and [pricing](https://aistudio.google.com/docs/pricing) before sending personal data.
 
-   ```sh
-   psql -W 'host=POOLER_HOST port=5432 dbname=postgres user=postgres.PROJECT_REF sslmode=verify-full sslrootcert=system'
-   ```
+## Telegram Commands
 
-4. Set `SUPABASE_DB_HOST` (hostname only), `SUPABASE_DB_USER` (`job_hunter_bot.PROJECT_REF` for the pooler or `job_hunter_bot` for direct access) and `SUPABASE_DB_PASSWORD` in `.env`. Never use the admin account in the app. To test live read access explicitly, run `python -c 'from src.database import check_connection; print(check_connection())'`.
+| Command | Description |
+| --- | --- |
+| `/start`, `/help` | Show available commands and usage notes. |
+| `/jobs` | Browse qualified jobs from the latest search (`data/latest_search.json` verified against Supabase). Never runs collectors or Gemini. |
+| `/saved` | Browse saved jobs directly from Supabase (includes historical jobs > 30 days old). Supports JD view, unsave, skip, apply, and AI Assistant. |
+| `/applied` | Browse application history sorted newest to oldest with `Asia/Ho_Chi_Minh` timestamps (immutable; preserves history > 30 days). |
+| `/stats` | Show database counts (total, matched ≥ 6.5, notified, saved, applied, skipped) via SQL aggregation without loading JDs. |
+| `/search` | Trigger an on-demand live search in the background (requires `--confirm-services`; blocked if another run is active). |
+| `/status` | Show bot status, scheduler state, enabled sources, last run/success/next run times (`GMT+7`), per-source status, and pending AI/notification queue counts. |
+
+Inline buttons on job cards support **View JD**, **Save / Unsave**, **Skip**, **Open Application URL**, **AI Application Assistant** (Cover Letter, Email, CV Suggestions in VI/EN + opt-in copyable draft), and two-step **Mark as Applied**.
 
 ## Usage
 
-**Offline** — inspect sample listings and filter decisions:
-
 ```sh
-python main.py --itviec-html tests/fixtures/itviec_search.html --details-dir tests/fixtures/itviec_details --as-of 2026-05-12
-python main.py --itviec-file tests/fixtures/itviec.json --as-of 2026-05-12
-```
-
-**Resume extraction** — place an unlocked PDF (up to 10 MiB and 20 pages) in `data/`. Run only if you agree to send it to Google:
-
-```sh
+# 1. Extract structured profile from local PDF (sends PDF to Gemini)
 python main.py profile --resume data/resume.pdf
+
+# 2. Collect only (no Gemini, no Telegram)
+python main.py collect --source all
+
+# 3. Offline mock pipeline (zero network, zero real DB/Gemini/profile)
+python main.py run --mock
+
+# 4. Live search pipeline only (saves to Supabase & data/latest_search.json; no Telegram)
+python main.py run --confirm-services --limit 15
+
+# 5. Telegram bot only (interactive tracker & AI assistant; scheduler and /search OFF)
+python main.py bot
+
+# 6. Telegram bot with manual /search enabled (scheduler still OFF)
+python main.py bot --confirm-services
+
+# 7. Full integrated mode: Telegram bot + 72-hour scheduler + auto notifications
+python main.py bot --schedule --confirm-services
 ```
 
-Review `data/profile.json` locally against the resume. Verify skills and achievements, and keep personal projects separate from work and internships. Missing lists should be empty. Errors leave the previous profile intact. The command does not write to Supabase.
+Optional `--limit N` on `main.py bot` overrides `scheduler.score_limit` from [config.yaml](config.yaml) (default `15`). Per-source HTTP budgets (`max_requests: 30`) remain enforced independently in `config.yaml`.
 
-**Collection status** — `python main.py collect --source all` also accepts `itviec`, `glints`, `careerlink`, `jobsgo` (and `--keyword` for any keyword in `config.yaml`). A failure in one source does not stop the remaining sources. The CLI explains why and exits with code `1` when no source can run, rather than reporting zero matches.
+## Scheduler
 
-**Search pipeline** — run from the repository root:
-
-```sh
-python main.py run --mock          # synthetic listings/profile, mock Gemini and in-memory DB
-python main.py run --mock --limit 5
-python main.py run --limit 5       # reports disabled sources while HTTP is pending
-```
-
-Mock runs use 2026-05-12 and discard their database on exit. They never read the real profile, secrets or match cache. `--limit` bounds new evaluations, not collection or cached results. `Pending` counts deferred and failed evaluations; `Failed` is the failed subset. `Missing Data` is separate. Counts start at the parser output, after any within-page deduplication.
-
-Before a live run, review the profile and schema. On an existing pre-08 database, apply **only** the phase 08 `ALTER TABLE` and grants at the end of [schema.sql](sql/schema.sql) in a transaction, not the initial setup. Live access requires both per-source approval and explicit `--confirm-services` consent to contact approved sites, read and write Supabase, and send profile and job data to Gemini. Never enable a source until access and URLs are verified.
-
-## Telegram cá nhân (giai đoạn 09–11)
-
-1. Mở [@BotFather](https://t.me/BotFather) trong Telegram, gửi `/newbot`, đặt tên và username kết thúc bằng `bot`. Chép token **chỉ vào `.env` cục bộ** theo [.env.example](.env.example). Nếu đã có `.env`, chỉ thêm các biến còn thiếu. Không gửi token qua chat, dán vào URL hay ghi vào Git. Nếu lộ, dùng `/revoke` ở BotFather.
-2. Để `TELEGRAM_ENABLED=false`. Mở **chat riêng** với bot mới, gửi một chuỗi ngẫu nhiên tự chọn. Khi bot chưa chạy polling và bạn đồng ý kết nối Telegram, chạy đoạn sau trong môi trường ảo tại thư mục dự án. Nhập lại đúng chuỗi, không nhập token. Chỉ lấy hai ID của tin nhắn đó; không chia sẻ chúng. Nếu không thấy kết quả, kiểm tra bot không có webhook hay phiên polling khác và gửi lại tin mới.
-
-```sh
-python - <<'PY'
-import asyncio, logging, os
-from getpass import getpass
-from dotenv import load_dotenv
-from telegram import Bot
-load_dotenv('.env', interpolate=False)
-logging.disable(logging.CRITICAL)
-async def identify():
-    marker = getpass('Chuỗi vừa gửi cho bot: ')
-    async with Bot(os.environ['TELEGRAM_BOT_TOKEN']) as bot:
-        for update in await bot.get_updates(timeout=5, allowed_updates=['message']):
-            m = update.message
-            if m and m.chat.type == 'private' and marker and m.text == marker:
-                print('TELEGRAM_USER_ID=', m.from_user.id, sep='')
-                print('TELEGRAM_CHAT_ID=', m.chat.id, sep='')
-                return
-        print('Chưa tìm thấy tin nhắn.')
-try:
-    asyncio.run(identify())
-except Exception:
-    print('Kiểm tra token, kết nối và trạng thái polling/webhook.')
-PY
-```
-
-3. Ghi hai ID vào `.env`, cấu hình Supabase như trên. Chỉ khi cho phép **đọc Supabase và gửi dữ liệu việc làm tới Telegram**, đặt `TELEGRAM_ENABLED=true` rồi chạy `python main.py bot`. Dừng bằng Ctrl+C. [Polling](https://docs.python-telegram-bot.org/en/v22.8/telegram.ext.application.html#telegram.ext.Application.run_polling) là bot chủ động hỏi Telegram để nhận cập nhật, phù hợp chạy local. [Webhook](https://core.telegram.org/bots/api#setwebhook) là Telegram đẩy cập nhật tới máy chủ HTTPS công khai; không dùng đồng thời với polling.
-4. `/start` và `/help` hiển thị hướng dẫn. `/jobs` đọc lượt `run` thật thành công gần nhất trên máy này (`data/latest_search.json` chỉ chứa thống kê và ID) rồi đối chiếu Supabase. Nếu chưa có file, bot đọc tin đã chấm còn hạn trong database, không suy đoán tổng thu thập. `run --mock` không thay dữ liệu thật. `/saved` và `/applied` truy vấn trực tiếp Supabase (giữ dữ liệu lịch sử quá 30 ngày và không phụ thuộc `latest_search.json`). `/stats` chạy truy vấn đếm tổng hợp trong database. Các lệnh tương tác không gửi thông báo tự động và không đổi `notified_at`.
-5. Nút URL mở trang tuyển dụng, không đánh dấu ứng tuyển. Các nút **Lưu lại / Bỏ lưu**, **Bỏ qua** và **Tôi đã ứng tuyển** (có bước xác nhận, lưu `applied_at` và hiển thị theo `Asia/Ho_Chi_Minh`) cập nhật trực tiếp `user_status` trong Supabase; trạng thái `applied` không bị ghi đè hay đặt lại thời gian. Nút **✍️ AI hỗ trợ ứng tuyển** (trên `/jobs` và `/saved`) chỉ gọi Gemini khi bạn chọn xong chức năng (Cover Letter, Email, Gợi ý CV) và ngôn ngữ (Tiếng Việt / English), đọc từ `data/profile.json` (không phân tích lại PDF) và lưu cache trong bộ nhớ theo phiên bản hồ sơ + JD. Toàn bộ tin nhắn chính giữ `protect_content=True`; khi cần sao chép, bấm **📋 Gửi bản dễ sao chép** để nhận bản nháp `<pre>` từ cache. Test ngoại tuyến: `python -m pytest -q tests/test_bot.py tests/test_application_assistant.py` (không cần token).
+- **Exact 72-hour UTC interval**: Configured via `scheduler.interval_hours` in [config.yaml](config.yaml) and persisted in `job_hunter.scheduler_state.next_run_at` (UTC; rendered as `Asia/Ho_Chi_Minh` in Telegram).
+- **Restart & missed-run safety**: Restarting the bot never resets `next_run_at`. If the laptop was asleep or powered off past `next_run_at`, the scheduler runs **one** catch-up cycle on startup and advances `next_run_at` to `now + 72h` (never bursts multiple runs).
+- **Concurrency protection**: Combines an in-process `asyncio.Lock` (blocking overlapping scheduler and `/search` runs) with a PostgreSQL lock in `job_hunter.scheduler_state` (preventing collisions with CLI `main.py run --confirm-services`, with 45-minute stale-lock expiry).
+- **Failure handling & recovery**:
+  - Zero matching jobs when sources succeed counts as `success` and sends no spam notification.
+  - Partial source errors or budget limits are recorded as `partial`, preserving valid jobs and showing per-source status.
+  - Full failures (all sources disabled/errored or all new Gemini scores failed) do **not** overwrite `data/latest_search.json`, preserve `last_success_at`, and use bounded retry backoff (`60m`, `240m`, then full `72h`).
+  - Failed Telegram deliveries leave `notified_at` as `NULL` and retry sending from Supabase without re-running collectors or Gemini.
+  - If Telegram succeeds but `mark_notified` fails due to a transient DB outage, affected IDs are persisted locally to `data/pending_notified.json` and flushed on recovery to avoid duplicate sends.
 
 ## Testing
 
@@ -139,19 +175,20 @@ PY
 python -m pytest -q
 ```
 
-Tests use synthetic listings, generated PDFs, mocked Gemini responses and an in-memory database. No live credentials are needed. [mock_profile.json](tests/fixtures/mock_profile.json) shows a fictional entry-level profile in the resume parser's output format.
+- **Verified offline (automated pytest suite)**: Parsers, mandatory filters, resume validation, batched matching, pipeline mock runs, Supabase SQL logic (via in-memory SQLite), Interactive Job Tracker, On-Demand AI Application Assistant, and 72-hour Scheduler/Notification recovery — all tested offline with mocked HTTP, mocked Gemini, mocked Telegram, and mock UTC clocks.
+- **Requires live user verification**: End-to-end live runs against real ITviec/Glints/CareerLink/JobsGO HTML, live Gemini Developer API quota/latency, live Supabase PostgreSQL permissions/RLS after applying `002_scheduler_state.sql`, and live Telegram polling in your private chat.
 
-## Current Limitations
+## Limitations
 
-- Apply [sql/migrations/001_add_sources.sql](sql/migrations/001_add_sources.sql) once on existing Supabase databases before saving Glints, CareerLink or JobsGO jobs.
-- Schema validation cannot verify that every extracted fact is true. Offline tests do not verify a live Gemini account or Supabase permissions.
+- Automated applications, CV uploads, Gmail/SMTP sending, interview/offer tracking, CSV export, and multi-user support are intentionally out of scope.
+- `data/profile.json`, `data/matches/`, `data/latest_search.json`, and `data/pending_notified.json` live on local disk; cloud deployments with ephemeral filesystems need a persistent volume or database/secret storage for `profile.json` and caches.
+- Because Telegram and PostgreSQL do not share a two-phase commit, if both Supabase fails immediately after a Telegram send *and* the host crashes before flushing `data/pending_notified.json`, at-least-once delivery (one duplicate digest) is the worst-case fallback.
+- `TopDev` remains disabled (`access_approved: false`) while preserving historical database records.
 
-## Project Status
+## Privacy & Security
 
-Phase 08: [run_pipeline](src/pipeline.py) checks history before downloading details, stores complete candidates before applying the budget, and retries unscored jobs within the age window. [match_jobs](src/ai/job_matcher.py) evaluates up to 30 uncached jobs by default in batches of four. Keep the private `data/matches/` cache out of Git. `result.ready` contains newly saved `(Job, Match)` pairs in descending score order, only when eligible and at or above the configured threshold.
-
-Phase 09: [Telegram bot](src/bot/) provides owner-only access via local polling. The pipeline does not send notifications, schedule runs or submit applications.
-
-Phase 10: Interactive Telegram job tracker adds Save/Unsave, Skip, two-step Apply confirmation (`Asia/Ho_Chi_Minh` timestamp, immutable `applied` state), `/saved`, `/applied`, and SQL aggregate `/stats` on the existing Supabase schema (no new migration required).
-
-Phase 11: On-demand [AI Application Assistant](src/ai/application_assistant.py) generates Cover Letters, Email drafts (Subject + Body), and CV tailoring suggestions in Vietnamese or English via Gemini structured output with bounded in-memory caching, strict prompt-injection/URL guards, and opt-in copyable drafts. Never runs inside the search pipeline and never sends emails or modifies CV files.
+- **Owner-only access**: Every Telegram command and inline callback verifies exact `TELEGRAM_USER_ID`, `TELEGRAM_CHAT_ID`, and `chat.type == 'private'`.
+- **Callback hardening**: `job_id` is never placed in `callback_data` (all payloads ≤ 64 bytes); callbacks are whitelisted per `message_id` with rotating cryptographic tokens and concurrency locks.
+- **Content protection**: Primary bot messages use `protect_content=True`; copyable AI drafts (`protect_content=False`) are sent only when explicitly requested by the owner.
+- **Prompt-injection & HTML safety**: All JD and profile inputs are isolated as untrusted JSON data; AI output is schema-validated with URL blocking; all Telegram HTML output is escaped.
+- **No secret or CV leakage**: `.env`, `data/`, `private/`, and `*.pdf` are excluded in [.gitignore](.gitignore). Exceptions and logs redact tokens, database credentials, and resume contents.

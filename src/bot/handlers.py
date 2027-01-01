@@ -1,4 +1,4 @@
-"""Private interactive Telegram job tracker & on-demand AI assistant. No collector calls."""
+"""Private interactive Telegram job tracker, AI assistant, and opt-in 72-hour scheduler."""
 
 import asyncio
 import json
@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import ssl
+from collections import OrderedDict
 from datetime import date, timedelta
 
 from dotenv import dotenv_values
@@ -15,17 +16,18 @@ from telegram import Update
 from telegram.error import BadRequest, Conflict, InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
-from src import database
+from src import database, scheduler as sched
 from src.ai import application_assistant as assistant
 from src.bot import keyboards, messages
 from src.filters import Reason, check_description, filter_jobs, load_config
-from src.parsers.posting import DOMAINS
+from src.parsers.posting import DOMAINS, VIETNAM_TZ
 from src.pipeline import stored_job
 
 
 HTML = dict(parse_mode='HTML', disable_web_page_preview=True, protect_content=True)
 EDIT_HTML = dict(parse_mode='HTML', disable_web_page_preview=True)
 COPYABLE_HTML = dict(parse_mode='HTML', disable_web_page_preview=True, protect_content=False)
+MAX_VIEWS = 8
 
 
 def _job(row, config, today):
@@ -112,6 +114,25 @@ def _stats_data():
     return database.get_stats(threshold), threshold
 
 
+def _status_data():
+    config = load_config()
+    sched_cfg = sched.scheduler_config(config)
+    today = sched.utc_now().astimezone(VIETNAM_TZ).date()
+    threshold = max(6.5, config['score_threshold'])
+    since = today - timedelta(days=config['max_age_days'])
+    migration_missing = False
+    try:
+        state = database.get_scheduler_state()
+    except RuntimeError as exc:
+        if '42P01' in str(exc) or '3F000' in str(exc):
+            state = None
+            migration_missing = True
+        else:
+            raise
+    queue = database.count_queue_status(since, today, threshold)
+    return config, sched_cfg, state, queue, migration_missing
+
+
 def _fetch_job_and_config(job_id):
     return database.get_job(job_id), load_config()
 
@@ -135,13 +156,29 @@ def _owner(update, context):
             and (user.id, chat.id) == context.bot_data['owner'])
 
 
+def _views(bot_data: dict) -> OrderedDict:
+    views = bot_data.get('views')
+    if not isinstance(views, OrderedDict):
+        views = OrderedDict()
+        bot_data['views'] = views
+    return views
+
+
 def _set_view(context, mode, message_id, items, markup):
-    context.bot_data['view'] = {
+    views = _views(context.bot_data)
+    views[message_id] = {
         'mode': mode,
         'message_id': message_id,
         'items': items,
         'markup': markup,
     }
+    views.move_to_end(message_id)
+    while len(views) > MAX_VIEWS:
+        views.popitem(last=False)
+
+
+def _pop_view(context, message_id):
+    _views(context.bot_data).pop(message_id, None)
 
 
 def _assistant_cache(context) -> assistant.AssistantCache:
@@ -160,6 +197,45 @@ def _match_info(row: dict) -> dict:
     }
 
 
+def _make_notifier(app: Application):
+    async def send_notification(text: str, ranked: list[tuple[str, float]]) -> int:
+        _, chat_id = app.bot_data['owner']
+        key = secrets.token_hex(6)
+        markup = keyboards.open_new_jobs(key) if ranked else None
+        sent = await app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup, **HTML)
+        # Lưu view theo message_id riêng để không làm hỏng phiên người dùng đang xem tin khác.
+        views = _views(app.bot_data)
+        views[sent.message_id] = {
+            'mode': 'jobs',
+            'message_id': sent.message_id,
+            'items': list(ranked),
+            'markup': markup,
+        }
+        views.move_to_end(sent.message_id)
+        while len(views) > MAX_VIEWS:
+            views.popitem(last=False)
+        return sent.message_id
+
+    async def send_alert(text: str) -> None:
+        _, chat_id = app.bot_data['owner']
+        await app.bot.send_message(chat_id=chat_id, text=text, **HTML)
+
+    return send_notification, send_alert
+
+
+def _get_scheduler(context) -> sched.JobScheduler:
+    instance = context.bot_data.get('scheduler')
+    if instance is None:
+        send_notification, send_alert = _make_notifier(context.application)
+        instance = sched.JobScheduler(
+            send_notification=send_notification,
+            send_alert=send_alert,
+            limit_override=context.bot_data.get('limit_override'),
+        )
+        context.bot_data['scheduler'] = instance
+    return instance
+
+
 async def _show_remaining(query, context, mode, message_id, remaining, start_index, config, toast, *, alert=False):
     today = date.today()
     items = list(remaining)
@@ -172,7 +248,7 @@ async def _show_remaining(query, context, mode, message_id, remaining, start_ind
         except (OSError, RuntimeError, ValueError):
             await query.answer(toast, show_alert=alert)
             await query.edit_message_text(messages.ERROR)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         next_job = _validate_row(mode, next_row, next_score, config, today)
         if next_job and next_job.job_id == next_id:
@@ -187,7 +263,19 @@ async def _show_remaining(query, context, mode, message_id, remaining, start_ind
         items.pop(idx)
     await query.answer(toast, show_alert=alert)
     await query.edit_message_text(messages.empty_list(mode), **EDIT_HTML)
-    context.bot_data.pop('view', None)
+    _pop_view(context, message_id)
+
+
+async def _run_manual_search(context, status_message, job_scheduler: sched.JobScheduler):
+    try:
+        outcome = await job_scheduler.run_once(trigger='manual')
+        await status_message.edit_text(messages.search_result_summary(outcome), **EDIT_HTML)
+    except Exception as exc:
+        logging.getLogger(__name__).error('Lỗi /search (%s).', type(exc).__name__)
+        try:
+            await status_message.edit_text(messages.ERROR)
+        except TelegramError:
+            pass
 
 
 async def command(update, context):
@@ -201,6 +289,53 @@ async def command(update, context):
     cmd = message.text.split()[0].split('@')[0].lower()
     if cmd in ('/start', '/help'):
         await message.reply_text(messages.HELP, protect_content=True)
+        return
+    if cmd == '/status':
+        try:
+            config, sched_cfg, state, queue, migration_missing = await asyncio.to_thread(_status_data)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            await message.reply_text(messages.ERROR)
+            return
+        job_scheduler = context.bot_data.get('scheduler')
+        locked_at = sched.parse_utc(state.get('locked_at')) if state else None
+        db_locked = bool(
+            state and state.get('lock_owner') and locked_at
+            and locked_at >= sched.utc_now() - timedelta(minutes=45)
+        )
+        is_running = bool((job_scheduler and job_scheduler.is_running) or db_locked)
+        limit = context.bot_data.get('limit_override') or sched_cfg['score_limit']
+        text = messages.status_report(
+            scheduler_enabled=bool(context.bot_data.get('schedule_enabled')),
+            allow_services=bool(context.bot_data.get('allow_services')),
+            interval_hours=sched_cfg['interval_hours'],
+            score_limit=limit,
+            active_sources=sched.enabled_sources(config),
+            is_running=is_running,
+            state=state,
+            queue=queue,
+            migration_missing=migration_missing,
+        )
+        await message.reply_text(text, **HTML)
+        return
+    if cmd == '/search':
+        if not context.bot_data.get('allow_services'):
+            await message.reply_text(messages.SEARCH_DISABLED, protect_content=True)
+            return
+        job_scheduler = _get_scheduler(context)
+        active = context.bot_data.get('search_task')
+        if job_scheduler.is_running or context.bot_data.get('search_starting') or (active and not active.done()):
+            await message.reply_text(messages.SEARCH_BUSY, protect_content=True)
+            return
+        context.bot_data['search_starting'] = True
+        try:
+            sent = await message.reply_text(messages.SEARCH_STARTED, **HTML)
+            task = asyncio.create_task(_run_manual_search(context, sent, job_scheduler))
+            context.bot_data['search_task'] = task
+            tasks = context.bot_data.setdefault('bg_tasks', set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        finally:
+            context.bot_data['search_starting'] = False
         return
     if cmd == '/stats':
         try:
@@ -251,14 +386,16 @@ async def callback(update, context):
     if context.bot_data.get('busy'):
         await query.answer(messages.BUSY)
         return
-    view = context.bot_data.get('view') or {}
+    mid = query.message.message_id if query.message else None
+    view = _views(context.bot_data).get(mid) or {}
     message_id = view.get('message_id')
     items = view.get('items') or []
     markup = view.get('markup')
     mode = view.get('mode')
     data = query.data
-    # Only accept buttons on the owner's current page, not arbitrary client-supplied indexes.
-    if (not query.message or query.message.message_id != message_id or not markup or mode not in ('jobs', 'saved', 'applied')
+    # Only accept buttons on the owner's active tracked message, never client-supplied job IDs.
+    if (not query.message or query.message.message_id != message_id or not markup
+            or mode not in ('jobs', 'saved', 'applied')
             or not isinstance(data, str) or not data or len(data.encode()) > 64
             or not any(data == b.callback_data for row in markup.inline_keyboard for b in row)):
         await query.answer(messages.STALE, show_alert=True)
@@ -314,7 +451,7 @@ async def _handle_assistant(query, context, mode, message_id, items, index, job_
     if not job or job.job_id != job_id:
         await query.answer()
         await query.edit_message_text(messages.MISSING)
-        context.bot_data.pop('view', None)
+        _pop_view(context, message_id)
         return
 
     if action == 'ai':
@@ -381,7 +518,6 @@ async def _handle_assistant(query, context, mode, message_id, items, index, job_
         _set_view(context, mode, message_id, items, new_markup)
         return
 
-    # action in ('ag', 'ar')
     force = action == 'ar'
     if not force:
         try:
@@ -442,14 +578,14 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
                 return
             await query.answer()
             await query.edit_message_text(messages.ERROR)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         if action == 'ap' and row and row.get('user_status') == 'applied' and row.get('applied_at'):
             applied_job = _tracked_job(row, 'applied')
             if not applied_job:
                 await query.answer()
                 await query.edit_message_text(messages.MISSING)
-                context.bot_data.pop('view', None)
+                _pop_view(context, message_id)
                 return
             remaining = items[:index] + items[index + 1:]
             await _render_applied_confirmed(
@@ -461,7 +597,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
         if not job or job.job_id != job_id:
             await query.answer()
             await query.edit_message_text(messages.MISSING)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         key = secrets.token_hex(6)
         if action == 'go':
@@ -476,7 +612,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
             if not 0 <= part < pages:
                 await query.answer()
                 await query.edit_message_text(messages.STALE)
-                context.bot_data.pop('view', None)
+                _pop_view(context, message_id)
                 return
             new_markup = keyboards.description(key, index, part, pages)
         else:
@@ -503,7 +639,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
     if not row:
         await query.answer()
         await query.edit_message_text(messages.MISSING)
-        context.bot_data.pop('view', None)
+        _pop_view(context, message_id)
         return
 
     if action == 'cf':
@@ -514,7 +650,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
         if not applied_job or applied_job.job_id != job_id:
             await query.answer()
             await query.edit_message_text(messages.MISSING)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         remaining = items[:index] + items[index + 1:]
         toast = '✅ Đã đánh dấu ứng tuyển.' if updated else 'Công việc đã được đánh dấu ứng tuyển trước đó.'
@@ -540,7 +676,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
         if not job or job.job_id != job_id:
             await query.answer()
             await query.edit_message_text(messages.MISSING)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         key = secrets.token_hex(6)
         text = messages.listing(job, row, index, len(items), mode=mode)
@@ -564,7 +700,7 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
         if not job or job.job_id != job_id:
             await query.answer()
             await query.edit_message_text(messages.MISSING)
-            context.bot_data.pop('view', None)
+            _pop_view(context, message_id)
             return
         key = secrets.token_hex(6)
         text = messages.listing(job, row, index, len(items), mode=mode)
@@ -574,7 +710,6 @@ async def _handle_action(query, context, mode, message_id, items, index, job_id,
         _set_view(context, mode, message_id, items, new_markup)
         return
 
-    # action == 'sk'
     if not updated and row.get('user_status') != 'skipped':
         await query.answer(messages.ACTION_ERROR, show_alert=True)
         return
@@ -596,7 +731,7 @@ async def _render_applied_confirmed(query, context, mode, message_id, remaining,
     else:
         await query.answer(toast)
         await query.edit_message_text(text, **EDIT_HTML)
-        context.bot_data.pop('view', None)
+        _pop_view(context, message_id)
 
 
 def _error_hint(exc):
@@ -627,7 +762,13 @@ async def _error(update, context):
     logging.getLogger(__name__).error('%s', _error_hint(context.error))
 
 
-def run_bot():
+def run_bot(*, schedule: bool = False, confirm_services: bool = False, limit: int | None = None):
+    if schedule and not confirm_services:
+        raise ValueError(
+            'Bật --schedule yêu cầu thêm --confirm-services để xác nhận chạy tìm việc thật định kỳ.'
+        )
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError('--limit phải là số nguyên dương.')
     settings = dotenv_values(database.ROOT / '.env', interpolate=False) | os.environ
     if settings.get('TELEGRAM_ENABLED') != 'true':
         raise ValueError('Bot đang tắt. Chỉ đặt TELEGRAM_ENABLED=true khi cho phép Telegram và Supabase.')
@@ -638,11 +779,46 @@ def run_bot():
         raise ValueError('Kiểm tra TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID và TELEGRAM_CHAT_ID.')
     for name in ('telegram', 'httpx', 'httpcore'):
         logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+
+    async def post_init(application: Application):
+        if schedule:
+            stop_event = asyncio.Event()
+            application.bot_data['scheduler_stop'] = stop_event
+            job_scheduler = application.bot_data['scheduler']
+            application.bot_data['scheduler_task'] = asyncio.create_task(job_scheduler.loop(stop_event))
+
+    async def post_shutdown(application: Application):
+        stop_event = application.bot_data.get('scheduler_stop')
+        if stop_event is not None:
+            stop_event.set()
+        task = application.bot_data.get('scheduler_task')
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        for bg in list(application.bot_data.get('bg_tasks') or ()):
+            if not bg.done():
+                bg.cancel()
+
     try:
-        app = Application.builder().token(token).build()
+        app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
         app.bot_data['owner'] = tuple(map(int, ids))
         app.bot_data['assistant_cache'] = assistant.AssistantCache()
-        app.add_handler(CommandHandler(['start', 'help', 'jobs', 'saved', 'applied', 'stats'], command))
+        app.bot_data['views'] = OrderedDict()
+        app.bot_data['allow_services'] = bool(confirm_services)
+        app.bot_data['schedule_enabled'] = bool(schedule)
+        app.bot_data['limit_override'] = limit
+        send_notification, send_alert = _make_notifier(app)
+        app.bot_data['scheduler'] = sched.JobScheduler(
+            send_notification=send_notification,
+            send_alert=send_alert,
+            limit_override=limit,
+        )
+        app.add_handler(CommandHandler(
+            ['start', 'help', 'jobs', 'saved', 'applied', 'stats', 'search', 'status'], command,
+        ))
         app.add_handler(CallbackQueryHandler(callback))
         app.add_error_handler(_error)
         app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
