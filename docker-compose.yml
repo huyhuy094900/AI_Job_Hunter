@@ -1,0 +1,27 @@
+name: ai-job-hunter
+
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UID: ${HOST_UID:-1000}
+        GID: ${HOST_GID:-1000}
+    container_name: ai-job-hunter-bot
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./private:/app/private:ro
+    command: ["python", "main.py", "bot", "--schedule", "--confirm-services"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,40 @@
+# Git & VCS
+.git
+.gitignore
+
+# Secrets & local personal data (NEVER bake into Docker image)
+.env
+.env.*
+*.env
+data/
+private/
+cvs/
+profiles/
+personal_data/
+*.pdf
+*.doc
+*.docx
+*profile*.json
+*.pem
+*.key
+*.p12
+*.crt
+*.db
+*.sqlite*
+
+# Python / tests / local tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+sql/
+.vscode/
+.claude/
+tmp/
+temp/
+logs/
+*.log
+*.tmp
+README.md
+CLAUDE.md
