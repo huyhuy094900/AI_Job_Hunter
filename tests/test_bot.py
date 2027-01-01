@@ -15,6 +15,8 @@ from telegram.request import HTTPXRequest
 
 import main
 from src import database, pipeline
+from src.ai import application_assistant as assistant
+from src.ai import gemini
 from src.bot import handlers, messages
 
 
@@ -43,6 +45,9 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr('socket.socket.connect', deny)
     monkeypatch.setattr(database, '_connect', deny)
     monkeypatch.setattr(database, 'ROOT', tmp_path)
+    monkeypatch.setattr(gemini, 'ROOT', tmp_path)
+    monkeypatch.setattr(gemini, 'generate_json', deny)
+    monkeypatch.setattr(assistant.time, 'sleep', lambda *a: None)
     monkeypatch.setattr(pipeline, 'profile_path', lambda: tmp_path / 'data/profile.json')
     monkeypatch.setattr(handlers, 'dotenv_values', lambda *a, **kw: {})
     for name, value in SETTINGS.items():
@@ -333,6 +338,7 @@ def test_save_unsave_and_replay_protection(bot):
             ['🔍 Xem chi tiết JD'],
             ['⭐ Lưu lại', '❌ Bỏ qua'],
             ['🚀 Mở trang ứng tuyển'],
+            ['✍️ AI hỗ trợ ứng tuyển'],
             ['✅ Tôi đã ứng tuyển'],
             ['1/3', 'Sau ▶️'],
         ]
@@ -650,3 +656,182 @@ def test_concurrent_double_click_blocked_and_bot_restart_preserves_state(offline
             assert 'Phù hợp: 1' in jobs_summary['text']
 
     asyncio.run(scenario())
+
+
+def _write_mock_profile():
+    from pathlib import Path
+    src_profile = Path(__file__).resolve().parent / 'fixtures' / 'mock_profile.json'
+    target = gemini.ROOT / 'data' / 'profile.json'
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(src_profile.read_text(encoding='utf-8'), encoding='utf-8')
+    return target
+
+
+def test_ai_assistant_menu_navigation_does_not_call_gemini(bot, monkeypatch):
+    spy = Mock(side_effect=AssertionError('Không được gọi Gemini khi mở menu hoặc chưa chọn ngôn ngữ'))
+    monkeypatch.setattr(gemini, 'generate_json', spy)
+
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        # Mở menu AI -> không gọi Gemini
+        _, (action, menu) = await send(button(card, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        assert action == 'editMessageText' and 'AI APPLICATION ASSISTANT' in menu['text']
+        assert _labels(menu) == [
+            ['📝 Viết Cover Letter'],
+            ['📧 Viết email ứng tuyển'],
+            ['📄 Gợi ý điều chỉnh CV'],
+            ['◀️ Quay lại công việc'],
+        ]
+        # Chọn chức năng nhưng chưa chọn ngôn ngữ -> không gọi Gemini
+        _, (_, lang_menu) = await send(button(menu, 'Viết Cover Letter')['callback_data'])
+        assert 'Chọn ngôn ngữ nội dung' in lang_menu['text']
+        assert _labels(lang_menu) == [['🇻🇳 Tiếng Việt'], ['🇬🇧 English'], ['◀️ Quay lại']]
+        # Quay lại menu rồi quay lại đúng trang công việc -> không gọi Gemini
+        _, (_, menu_back) = await send(button(lang_menu, 'Quay lại')['callback_data'])
+        assert 'Bạn muốn tôi hỗ trợ điều gì?' in menu_back['text']
+        _, (_, job_back) = await send(button(menu_back, 'Quay lại công việc')['callback_data'])
+        assert 'Công việc 1/3' in job_back['text']
+        spy.assert_not_called()
+    bot(scenario)
+
+
+def test_ai_assistant_full_flow_cache_regen_copyable_and_saved(bot, monkeypatch):
+    _write_mock_profile()
+    counter = [0]
+
+    def fake_generate(instruction, contents, schema):
+        counter[0] += 1
+        payload = json.loads(contents)
+        kind, lang = payload['content_type'], payload['language']
+        if kind == 'cover_letter':
+            return json.dumps({
+                'content': (f'Cover letter {lang} #{counter[0]} cho [Họ và tên]. ' + 'Python PyTorch NLP. ' * 95),
+            })
+        if kind == 'email':
+            return json.dumps({
+                'subject': f'Ứng tuyển AI Intern - [Họ và tên] ({lang}) #{counter[0]}',
+                'body': f'Xin chào quý công ty ({lang}) #{counter[0]}. [Họ và tên] | [Số điện thoại] | [Email]',
+            })
+        return json.dumps({
+            'skills_to_highlight': ['Python', 'PyTorch'],
+            'priority_projects': ['Vietnamese news classification'],
+            'bullet_rewrites': [{
+                'project_or_section': 'Vietnamese news classification',
+                'current_evidence': 'Macro F1 0.74 -> 0.80',
+                'suggested_bullet': f'Tối ưu mô hình phân loại văn bản, tăng macro F1 lên 0.80 (#{counter[0]}).',
+            }],
+            'missing_skills': ['Docker'],
+            'ats_keywords': ['Python', 'PyTorch', 'NLP'],
+        })
+
+    monkeypatch.setattr(gemini, 'generate_json', Mock(side_effect=fake_generate))
+
+    async def scenario(send, records):
+        # 1. Truy cập từ /jobs trang 2/3 -> Cover Letter (VI) nhiều trang + cache + viết lại + đổi ngôn ngữ + gửi bản sao chép
+        (_, summary), = await send('/jobs')
+        _, (_, card1) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        _, (_, card2) = await send(button(card1, 'Sau')['callback_data'])
+        assert 'Công việc 2/3' in card2['text']
+        _, (_, menu) = await send(button(card2, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, lang) = await send(button(menu, 'Viết Cover Letter')['callback_data'])
+        events = await send(button(lang, 'Tiếng Việt')['callback_data'])
+        # Có trạng thái đang tạo rồi mới thay bằng kết quả
+        assert any('Đang tạo nội dung' in p['text'] for a, p in events if a == 'editMessageText')
+        res_vi = events[-1][1]
+        assert 'Cover letter vi #1' in res_vi['text'] and '1/2' in res_vi['text']
+        assert counter[0] == 1
+        # Phân trang nội dung AI dài không gọi thêm Gemini
+        _, (_, page2) = await send(button(res_vi, 'Sau')['callback_data'])
+        assert '2/2' in page2['text'] and counter[0] == 1
+        # Gửi bản dễ sao chép dùng cache (0 lần gọi Gemini), protect_content=False, không làm mất trang đang xem
+        copy_events = await send(button(page2, 'Gửi bản dễ sao chép')['callback_data'])
+        assert counter[0] == 1
+        sent_copies = [p for a, p in copy_events if a == 'sendMessage']
+        assert sent_copies and all(p['protect_content'] is False and '<pre>' in p['text'] for p in sent_copies)
+        # Đổi ngôn ngữ sang English -> gọi Gemini lần 2; đổi lại Tiếng Việt -> hit cache (vẫn 2)
+        res_en = (await send(button(page2, 'Đổi ngôn ngữ')['callback_data']))[-1][1]
+        assert 'Cover letter en #2' in res_en['text'] and counter[0] == 2
+        res_vi_cached = (await send(button(res_en, 'Đổi ngôn ngữ')['callback_data']))[-1][1]
+        assert 'Cover letter vi #1' in res_vi_cached['text'] and 'Bộ nhớ đệm' in res_vi_cached['text']
+        assert counter[0] == 2
+        # Nhấn Viết lại -> gọi Gemini lần 3 và cập nhật nội dung
+        res_vi_new = (await send(button(res_vi_cached, 'Viết lại')['callback_data']))[-1][1]
+        assert 'Cover letter vi #3' in res_vi_new['text'] and counter[0] == 3
+        # Quay lại đúng công việc ở /jobs trang 2/3, không đổi trạng thái tracker hay notified_at
+        _, (_, back_job) = await send(button(res_vi_new, 'Quay lại công việc')['callback_data'])
+        assert 'Công việc 2/3' in back_job['text']
+        assert records['itviec:b'].get('user_status') is None
+        assert records['itviec:b'].get('notified_at') is None
+
+        # 2. Truy cập từ /saved -> Email (EN) + bản sao chép tách Subject & Body + CV Suggestions (VI)
+        records['itviec:b']['user_status'] = 'saved'
+        (_, saved_card), = await send('/saved')
+        assert saved_card['protect_content'] is True
+        _, (_, smenu) = await send(button(saved_card, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, slang) = await send(button(smenu, 'Viết email ứng tuyển')['callback_data'])
+        email_res = (await send(button(slang, 'English')['callback_data']))[-1][1]
+        assert 'Email Subject:' in email_res['text'] and 'Email Body:' in email_res['text']
+        email_copies = [p for a, p in await send(button(email_res, 'Gửi bản dễ sao chép')['callback_data'])
+                        if a == 'sendMessage']
+        assert len(email_copies) == 2 and 'Email Subject' in email_copies[0]['text'] and 'Email Body' in email_copies[1]['text']
+        # Quay lại /saved -> Gợi ý điều chỉnh CV (VI) -> Quay lại vẫn ở /saved
+        _, (_, back_saved) = await send(button(email_res, 'Quay lại công việc')['callback_data'])
+        assert '⭐ Công việc đã lưu 1/1' in back_saved['text']
+        _, (_, smenu2) = await send(button(back_saved, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, vlang) = await send(button(smenu2, 'Gợi ý điều chỉnh CV')['callback_data'])
+        cv_res = (await send(button(vlang, 'Tiếng Việt')['callback_data']))[-1][1]
+        assert 'Kỹ năng đã có nên nhấn mạnh' in cv_res['text'] and 'Kỹ năng còn thiếu' in cv_res['text']
+        assert records['itviec:b']['user_status'] == 'saved' and records['itviec:b'].get('notified_at') is None
+        # Trong /applied không hiển thị nút AI hỗ trợ ứng tuyển
+        records['itviec:c']['user_status'] = 'applied'
+        records['itviec:c']['applied_at'] = datetime(2026, 5, 12, 3, 15, tzinfo=timezone.utc)
+        (_, applied_card), = await send('/applied')
+        assert not any('AI hỗ trợ' in label for line in _labels(applied_card) for label in line)
+    bot(scenario)
+
+
+def test_ai_assistant_missing_profile_gemini_errors_and_unauthorized(bot, monkeypatch):
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        _, (_, menu) = await send(button(card, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, lang) = await send(button(menu, 'Viết Cover Letter')['callback_data'])
+        vi_cb = button(lang, 'Tiếng Việt')['callback_data']
+
+        # Người dùng không được phép không thể bấm nút AI
+        (act, denied), = await send(vi_cb, user=OWNER | {'id': 999})
+        assert act == 'answerCallbackQuery' and denied['text'] == messages.DENIED
+
+        # Thiếu profile.json -> báo rõ lý do, không gọi Gemini, vẫn quay lại công việc được
+        _, (_, missing_err) = await send(vi_cb)
+        assert 'profile.json' in missing_err['text']
+        assert button(missing_err, 'Quay lại công việc')
+        # Callback cũ bị từ chối
+        (stale_act, stale_p), = await send(vi_cb)
+        assert stale_act == 'answerCallbackQuery' and stale_p['text'] == messages.STALE
+
+        # Có profile nhưng Gemini timeout -> hiển thị lỗi + nút Thử lại và Quay lại
+        _write_mock_profile()
+        monkeypatch.setattr(gemini, 'generate_json', Mock(side_effect=gemini.TemporaryError('Hết thời gian chờ Gemini.')))
+        _, (_, card_back) = await send(button(missing_err, 'Quay lại công việc')['callback_data'])
+        _, (_, menu2) = await send(button(card_back, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, lang2) = await send(button(menu2, 'Viết email ứng tuyển')['callback_data'])
+        err_events = await send(button(lang2, 'English')['callback_data'])
+        err_card = err_events[-1][1]
+        assert 'Hết thời gian chờ Gemini' in err_card['text']
+        assert button(err_card, 'Thử lại') and button(err_card, 'Quay lại công việc')
+        assert gemini.generate_json.call_count == 2
+
+        # Job trong /saved thiếu JD đầy đủ -> báo rõ lý do, không gọi thêm Gemini
+        gemini.generate_json.reset_mock()
+        records['itviec:short'] = row('short', 8.0) | {
+            'user_status': 'saved', 'description': 'AI Intern ngắn...',
+        }
+        (_, scard), = await send('/saved')
+        _, (_, smenu) = await send(button(scard, 'AI hỗ trợ ứng tuyển')['callback_data'])
+        _, (_, slang) = await send(button(smenu, 'Gợi ý điều chỉnh CV')['callback_data'])
+        _, (_, jd_err) = await send(button(slang, 'Tiếng Việt')['callback_data'])
+        assert 'JD' in jd_err['text'] and button(jd_err, 'Quay lại công việc')
+        gemini.generate_json.assert_not_called()
+    bot(scenario)

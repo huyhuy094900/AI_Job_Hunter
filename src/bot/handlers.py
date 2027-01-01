@@ -1,4 +1,4 @@
-"""Private interactive Telegram job tracker. No collector or Gemini requests."""
+"""Private interactive Telegram job tracker & on-demand AI assistant. No collector calls."""
 
 import asyncio
 import json
@@ -16,6 +16,7 @@ from telegram.error import BadRequest, Conflict, InvalidToken, NetworkError, Ret
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
 from src import database
+from src.ai import application_assistant as assistant
 from src.bot import keyboards, messages
 from src.filters import Reason, check_description, filter_jobs, load_config
 from src.parsers.posting import DOMAINS
@@ -24,6 +25,7 @@ from src.pipeline import stored_job
 
 HTML = dict(parse_mode='HTML', disable_web_page_preview=True, protect_content=True)
 EDIT_HTML = dict(parse_mode='HTML', disable_web_page_preview=True)
+COPYABLE_HTML = dict(parse_mode='HTML', disable_web_page_preview=True, protect_content=False)
 
 
 def _job(row, config, today):
@@ -142,6 +144,22 @@ def _set_view(context, mode, message_id, items, markup):
     }
 
 
+def _assistant_cache(context) -> assistant.AssistantCache:
+    cache = context.bot_data.get('assistant_cache')
+    if cache is None:
+        cache = assistant.AssistantCache()
+        context.bot_data['assistant_cache'] = cache
+    return cache
+
+
+def _match_info(row: dict) -> dict:
+    return {
+        key: row.get(key)
+        for key in ('ai_score', 'ai_reason', 'matched_skills', 'missing_skills')
+        if row.get(key) is not None
+    }
+
+
 async def _show_remaining(query, context, mode, message_id, remaining, start_index, config, toast, *, alert=False):
     today = date.today()
     items = list(remaining)
@@ -255,19 +273,162 @@ async def callback(update, context):
     _, action, *rest = parts
     try:
         index = int(rest[0])
-        part = int(rest[1]) if action == 'jd' and len(rest) == 2 else None
     except ValueError:
         await query.answer(messages.STALE, show_alert=True)
         return
-    if not 0 <= index < len(items) or (action == 'jd' and part is None):
+    if not 0 <= index < len(items):
         await query.answer(messages.STALE, show_alert=True)
         return
     job_id, score = items[index]
     context.bot_data['busy'] = True
     try:
-        await _handle_action(query, context, mode, message_id, items, index, job_id, score, action, part)
+        if action in ('ai', 'ak', 'ag', 'ar', 'apg', 'acp'):
+            await _handle_assistant(query, context, mode, message_id, items, index, job_id, score, action, rest[1:])
+        else:
+            part = None
+            if action == 'jd':
+                if len(rest) != 2:
+                    await query.answer(messages.STALE, show_alert=True)
+                    return
+                try:
+                    part = int(rest[1])
+                except ValueError:
+                    await query.answer(messages.STALE, show_alert=True)
+                    return
+            await _handle_action(query, context, mode, message_id, items, index, job_id, score, action, part)
     finally:
         context.bot_data['busy'] = False
+
+
+async def _handle_assistant(query, context, mode, message_id, items, index, job_id, score, action, extra):
+    if mode not in ('jobs', 'saved'):
+        await query.answer(messages.STALE, show_alert=True)
+        return
+    today = date.today()
+    try:
+        row, config = await asyncio.to_thread(_fetch_job_and_config, job_id)
+    except (OSError, RuntimeError, ValueError):
+        await query.answer(messages.ACTION_ERROR, show_alert=True)
+        return
+    job = _validate_row(mode, row, score, config, today)
+    if not job or job.job_id != job_id:
+        await query.answer()
+        await query.edit_message_text(messages.MISSING)
+        context.bot_data.pop('view', None)
+        return
+
+    if action == 'ai':
+        key = secrets.token_hex(6)
+        new_markup = keyboards.assistant_menu(key, index)
+        await query.answer()
+        await query.edit_message_text(messages.assistant_menu(job), reply_markup=new_markup, **EDIT_HTML)
+        _set_view(context, mode, message_id, items, new_markup)
+        return
+
+    if not extra or extra[0] not in assistant.KIND_CODES:
+        await query.answer(messages.STALE, show_alert=True)
+        return
+    kind_code = extra[0]
+    kind = assistant.KIND_CODES[kind_code]
+
+    if action == 'ak':
+        key = secrets.token_hex(6)
+        new_markup = keyboards.assistant_language(key, index, kind_code)
+        await query.answer()
+        await query.edit_message_text(messages.assistant_language(job, kind), reply_markup=new_markup, **EDIT_HTML)
+        _set_view(context, mode, message_id, items, new_markup)
+        return
+
+    if len(extra) < 2 or extra[1] not in assistant.LANGUAGES:
+        await query.answer(messages.STALE, show_alert=True)
+        return
+    language = extra[1]
+    cache = _assistant_cache(context)
+    match_info = _match_info(row)
+
+    if action in ('apg', 'acp'):
+        try:
+            cached = await asyncio.to_thread(
+                assistant.lookup_cached, job, kind, language, match_info=match_info, cache=cache,
+            )
+        except assistant.AssistantInputError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        if cached is None:
+            await query.answer(messages.CACHE_EXPIRED, show_alert=True)
+            return
+        if action == 'acp':
+            await query.answer('📋 Đã gửi bản dễ sao chép bên dưới.')
+            for chunk in messages.assistant_copyable_chunks(cached):
+                await query.message.reply_text(chunk, **COPYABLE_HTML)
+            return
+        if len(extra) != 3:
+            await query.answer(messages.STALE, show_alert=True)
+            return
+        try:
+            part = int(extra[2])
+        except ValueError:
+            await query.answer(messages.STALE, show_alert=True)
+            return
+        pages = messages.assistant_result_pages(job, cached)
+        if not 0 <= part < len(pages):
+            await query.answer(messages.STALE, show_alert=True)
+            return
+        key = secrets.token_hex(6)
+        new_markup = keyboards.assistant_result(key, index, kind_code, language, job, part, len(pages))
+        await query.answer()
+        await query.edit_message_text(pages[part], reply_markup=new_markup, **EDIT_HTML)
+        _set_view(context, mode, message_id, items, new_markup)
+        return
+
+    # action in ('ag', 'ar')
+    force = action == 'ar'
+    if not force:
+        try:
+            cached = await asyncio.to_thread(
+                assistant.lookup_cached, job, kind, language, match_info=match_info, cache=cache,
+            )
+        except assistant.AssistantInputError as exc:
+            key = secrets.token_hex(6)
+            new_markup = keyboards.assistant_error(key, index, retryable=False)
+            await query.answer()
+            await query.edit_message_text(messages.assistant_error(job, str(exc)), reply_markup=new_markup, **EDIT_HTML)
+            _set_view(context, mode, message_id, items, new_markup)
+            return
+        if cached is not None:
+            pages = messages.assistant_result_pages(job, cached)
+            key = secrets.token_hex(6)
+            new_markup = keyboards.assistant_result(key, index, kind_code, language, job, 0, len(pages))
+            await query.answer()
+            await query.edit_message_text(pages[0], reply_markup=new_markup, **EDIT_HTML)
+            _set_view(context, mode, message_id, items, new_markup)
+            return
+
+    await query.answer('⏳ Đang tạo nội dung bằng AI...')
+    await query.edit_message_text(messages.assistant_loading(job, kind, language), **EDIT_HTML)
+    try:
+        generated = await asyncio.to_thread(
+            assistant.generate_application_content,
+            job, kind, language, match_info=match_info, cache=cache, force_regenerate=force,
+        )
+    except assistant.AssistantInputError as exc:
+        key = secrets.token_hex(6)
+        new_markup = keyboards.assistant_error(key, index, retryable=False)
+        await query.edit_message_text(messages.assistant_error(job, str(exc)), reply_markup=new_markup, **EDIT_HTML)
+        _set_view(context, mode, message_id, items, new_markup)
+        return
+    except assistant.AssistantGenerationError as exc:
+        key = secrets.token_hex(6)
+        new_markup = keyboards.assistant_error(key, index, kind_code, language, retryable=exc.retryable)
+        await query.edit_message_text(messages.assistant_error(job, str(exc)), reply_markup=new_markup, **EDIT_HTML)
+        _set_view(context, mode, message_id, items, new_markup)
+        return
+
+    pages = messages.assistant_result_pages(job, generated)
+    key = secrets.token_hex(6)
+    new_markup = keyboards.assistant_result(key, index, kind_code, language, job, 0, len(pages))
+    await query.edit_message_text(pages[0], reply_markup=new_markup, **EDIT_HTML)
+    _set_view(context, mode, message_id, items, new_markup)
 
 
 async def _handle_action(query, context, mode, message_id, items, index, job_id, score, action, part):
@@ -480,6 +641,7 @@ def run_bot():
     try:
         app = Application.builder().token(token).build()
         app.bot_data['owner'] = tuple(map(int, ids))
+        app.bot_data['assistant_cache'] = assistant.AssistantCache()
         app.add_handler(CommandHandler(['start', 'help', 'jobs', 'saved', 'applied', 'stats'], command))
         app.add_handler(CallbackQueryHandler(callback))
         app.add_error_handler(_error)
