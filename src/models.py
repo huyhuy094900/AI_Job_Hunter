@@ -19,13 +19,14 @@ class Job:
     employment_level: str | None = None
     experience_requirements: str | None = None
     employment_type: str | None = None
+    estimated_posted_at: date | None = None
 
     @property
     def job_id(self) -> str:
         return f"{self.source.casefold()}:{self.source_job_id}"
 
 
-SOURCES = {name.casefold(): name for name in ("ITviec", "TopDev")}
+SOURCES = {name.casefold(): name for name in ("ITviec", "TopDev", "Glints", "CareerLink", "JobsGO")}
 LOCATIONS = {
     "hanoi": "Hà Nội",
     "ha noi": "Hà Nội",
@@ -58,18 +59,22 @@ def parse_job(record: object) -> Job:
 
     source = data["source"].casefold()
     if source not in SOURCES:
-        raise ValueError("source phải là ITviec hoặc TopDev")
+        raise ValueError(f"source phải thuộc {', '.join(SOURCES.values())}")
     data["source"] = SOURCES[source]
     if location := data.get("location"):
         data["location"] = LOCATIONS.get(location.casefold(), location)
-    if posted_at := data.get("posted_at"):
+    for key in ("posted_at", "estimated_posted_at"):
+        if not (value := data.get(key)):
+            continue
         try:
-            parsed = date.fromisoformat(posted_at)
+            parsed = date.fromisoformat(value)
         except ValueError as exc:
-            raise ValueError("posted_at không phải ngày hợp lệ (YYYY-MM-DD)") from exc
-        if parsed.isoformat() != posted_at:
-            raise ValueError("posted_at phải có định dạng YYYY-MM-DD")
-        data["posted_at"] = parsed
+            raise ValueError(f"{key} không phải ngày hợp lệ (YYYY-MM-DD)") from exc
+        if parsed.isoformat() != value:
+            raise ValueError(f"{key} phải có định dạng YYYY-MM-DD")
+        data[key] = parsed
+    if data.get("posted_at"):
+        data.pop("estimated_posted_at", None)
     if url := data.get("url"):
         try:
             parts = urlsplit(url)

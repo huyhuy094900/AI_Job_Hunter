@@ -6,7 +6,7 @@ A Python CLI for finding **AI and machine learning internships and fresher roles
 
 ## Current Features
 
-- Normalize listings from ITviec and TopDev, deduplicate by source and posting ID, and flag missing or conflicting information.
+- Normalize listings from ITviec, Glints, CareerLink and JobsGO (while preserving historical TopDev rows), deduplicate by source and posting ID, and flag missing or conflicting information.
 - Check location, role, seniority and posting age. Explicit experience requirements can disqualify a listing even if the title says “Intern”.
 - Extract a resume with Gemini Structured Output. Validate the response with Pydantic before atomically replacing the local profile.
 - Store job records and user decisions through a PostgreSQL module. Updating a listing preserves saved, skipped and applied states.
@@ -85,7 +85,7 @@ python main.py profile --resume data/resume.pdf
 
 Review `data/profile.json` locally against the resume. Verify skills and achievements, and keep personal projects separate from work and internships. Missing lists should be empty. Errors leave the previous profile intact. The command does not write to Supabase.
 
-**Collection status** — `python main.py collect --source all` also accepts `itviec` or `topdev`. Both sources are disabled by default. The CLI explains why and exits with code `1` when no source can run, rather than reporting zero matches.
+**Collection status** — `python main.py collect --source all` also accepts `itviec`, `glints`, `careerlink`, `jobsgo` (and `--keyword` for any keyword in `config.yaml`). A failure in one source does not stop the remaining sources. The CLI explains why and exits with code `1` when no source can run, rather than reporting zero matches.
 
 **Search pipeline** — run from the repository root:
 
@@ -99,6 +99,40 @@ Mock runs use 2026-05-12 and discard their database on exit. They never read the
 
 Before a live run, review the profile and schema. On an existing pre-08 database, apply **only** the phase 08 `ALTER TABLE` and grants at the end of [schema.sql](sql/schema.sql) in a transaction, not the initial setup. Live access requires both per-source approval and explicit `--confirm-services` consent to contact approved sites, read and write Supabase, and send profile and job data to Gemini. Never enable a source until access and URLs are verified.
 
+## Telegram cá nhân (giai đoạn 09)
+
+1. Mở [@BotFather](https://t.me/BotFather) trong Telegram, gửi `/newbot`, đặt tên và username kết thúc bằng `bot`. Chép token **chỉ vào `.env` cục bộ** theo [.env.example](.env.example). Nếu đã có `.env`, chỉ thêm các biến còn thiếu. Không gửi token qua chat, dán vào URL hay ghi vào Git. Nếu lộ, dùng `/revoke` ở BotFather.
+2. Để `TELEGRAM_ENABLED=false`. Mở **chat riêng** với bot mới, gửi một chuỗi ngẫu nhiên tự chọn. Khi bot chưa chạy polling và bạn đồng ý kết nối Telegram, chạy đoạn sau trong môi trường ảo tại thư mục dự án. Nhập lại đúng chuỗi, không nhập token. Chỉ lấy hai ID của tin nhắn đó; không chia sẻ chúng. Nếu không thấy kết quả, kiểm tra bot không có webhook hay phiên polling khác và gửi lại tin mới.
+
+```sh
+python - <<'PY'
+import asyncio, logging, os
+from getpass import getpass
+from dotenv import load_dotenv
+from telegram import Bot
+load_dotenv('.env', interpolate=False)
+logging.disable(logging.CRITICAL)
+async def identify():
+    marker = getpass('Chuỗi vừa gửi cho bot: ')
+    async with Bot(os.environ['TELEGRAM_BOT_TOKEN']) as bot:
+        for update in await bot.get_updates(timeout=5, allowed_updates=['message']):
+            m = update.message
+            if m and m.chat.type == 'private' and marker and m.text == marker:
+                print('TELEGRAM_USER_ID=', m.from_user.id, sep='')
+                print('TELEGRAM_CHAT_ID=', m.chat.id, sep='')
+                return
+        print('Chưa tìm thấy tin nhắn.')
+try:
+    asyncio.run(identify())
+except Exception:
+    print('Kiểm tra token, kết nối và trạng thái polling/webhook.')
+PY
+```
+
+3. Ghi hai ID vào `.env`, cấu hình Supabase như trên. Chỉ khi cho phép **đọc Supabase và gửi dữ liệu việc làm tới Telegram**, đặt `TELEGRAM_ENABLED=true` rồi chạy `python main.py bot`. Dừng bằng Ctrl+C. [Polling](https://docs.python-telegram-bot.org/en/v22.8/telegram.ext.application.html#telegram.ext.Application.run_polling) là bot chủ động hỏi Telegram để nhận cập nhật, phù hợp chạy local. [Webhook](https://core.telegram.org/bots/api#setwebhook) là Telegram đẩy cập nhật tới máy chủ HTTPS công khai; không dùng đồng thời với polling.
+4. `/start` và `/help` hiển thị hướng dẫn. `/jobs` đọc lượt `run` thật thành công gần nhất trên máy này (`data/latest_search.json` chỉ chứa thống kê và ID) rồi đối chiếu Supabase. Nếu chưa có file, bot đọc tin đã chấm còn hạn trong database, không suy đoán tổng thu thập. `run --mock` không thay dữ liệu thật. Lệnh xem lại không gửi thông báo tự động và không đổi `notified_at`.
+5. Nút URL mở trang tuyển dụng, không đánh dấu ứng tuyển. Nút callback yêu cầu bot sửa tin hiện tại, mỗi lần một công việc hoặc một phần JD. Chỉ bàn phím mới nhất có hiệu lực; sau khi khởi động lại dùng `/jobs`. Test ngoại tuyến: `python -m pytest -q tests/test_bot.py` (không cần token).
+
 ## Testing
 
 ```sh
@@ -109,11 +143,11 @@ Tests use synthetic listings, generated PDFs, mocked Gemini responses and an in-
 
 ## Current Limitations
 
-- **HTTP collection is pending for both ITviec and TopDev.** Keep `access_approved` false until automated access and URLs are verified for each source. Live page structures and retrieval of real listings have not been confirmed.
+- Apply [sql/migrations/001_add_sources.sql](sql/migrations/001_add_sources.sql) once on existing Supabase databases before saving Glints, CareerLink or JobsGO jobs.
 - Schema validation cannot verify that every extracted fact is true. Offline tests do not verify a live Gemini account or Supabase permissions.
 
 ## Project Status
 
 Phase 08: [run_pipeline](src/pipeline.py) checks history before downloading details, stores complete candidates before applying the budget, and retries unscored jobs within the age window. [match_jobs](src/ai/job_matcher.py) evaluates up to 30 uncached jobs by default in batches of four. Keep the private `data/matches/` cache out of Git. `result.ready` contains newly saved `(Job, Match)` pairs in descending score order, only when eligible and at or above the configured threshold.
 
-No notifications are sent or marked as sent. Scheduling, Telegram and automatic submission are not part of this pipeline.
+Phase 09: [Telegram bot](src/bot/) provides owner-only, read-only access via local polling. The pipeline does not send notifications, schedule runs or submit applications.

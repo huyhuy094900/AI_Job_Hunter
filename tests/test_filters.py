@@ -83,6 +83,7 @@ def test_blocked_level_beats_positive_evidence(level):
     "We require 2+ years in ML.", "Yêu cầu từ 2 năm làm việc với NLP.",
     "We are looking for an experienced Senior AI Engineer.", "3+ years of relevant experience",
     "Kinh nghiệm: 3 năm", "At least 2 years’ experience with Python.",
+    "Yêu cầu tối thiểu 1 năm kinh nghiệm", "Ưu tiên ứng viên có 1 năm kinh nghiệm; bắt buộc 6 tháng kinh nghiệm.",
 ])
 def test_required_experience_overrides_intern_title(description):
     assert decide(description=description) == Reason.EXPERIENCE
@@ -92,6 +93,7 @@ def test_required_experience_overrides_intern_title(description):
     "Thực tập 3 tháng. Được hướng dẫn bởi Senior AI Engineer.", "Làm việc cùng trưởng nhóm.",
     "0-1 years of experience.", "2 years of experience preferred, not required.",
     "Có 1 năm kinh nghiệm là lợi thế.", "Không yêu cầu kinh nghiệm.",
+    "Ưu tiên ứng viên có 1 năm kinh nghiệm",
     "Công ty có 10 năm kinh nghiệm trong lĩnh vực AI.", "Không tuyển Senior.",
     "Có thể thực tập tối thiểu 3 tháng.", "Thời gian thực tập: ít nhất 6 tháng.",
     "At least 3 months of internship availability.", "Internship duration: minimum 3 months.",

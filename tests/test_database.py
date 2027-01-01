@@ -125,6 +125,20 @@ def test_pending_keeps_full_description_and_match_inputs(memory):
     assert json.loads(stored['hard_requirement_issues']) == result.hard_requirement_issues
 
 
+def test_bot_query_orders_eligible_jobs_and_preserves_notifications(memory):
+    for key, score, eligible in [('b', 9, True), ('a', 9, True), ('c', 6.5, True),
+                                 ('d', 10, False), ('e', 6.4, True), ('f', 10, True)]:
+        job = replace(JOB, source_job_id=key)
+        db.upsert_job(job)
+        db.save_ai_result(job.job_id, score, 'Đánh giá giả', [], [], eligible=eligible)
+    db.skip_job('itviec:f')
+    db.mark_notified('itviec:b')
+    rows = db.list_qualified_jobs(JOB.posted_at, JOB.posted_at, 6.5)
+    assert [r['source_job_id'] for r in rows] == ['a', 'b', 'c']
+    assert rows[1]['notified_at'] and rows[0]['notified_at'] is None
+    assert db.list_qualified_jobs(JOB.posted_at, JOB.posted_at, 6.5, []) == []
+
+
 def test_pending_priority_and_rejection(memory):
     for key in 'abc':
         db.upsert_job(replace(JOB, source_job_id=key), ready_for_scoring=True)

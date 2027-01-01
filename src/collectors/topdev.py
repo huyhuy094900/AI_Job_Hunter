@@ -10,4 +10,5 @@ from src.parsers.topdev import parse_topdev_search
 
 def search_topdev(config: dict, *, today: date | None = None,
                   history: Callable[[str], dict | None] | None = None, report=None) -> list[Job]:
-    return collect(config, "TopDev", parse_topdev_search, today=today, history=history, report=report)
+    return collect(config, "TopDev", lambda html: parse_topdev_search(html, deduplicate=False),
+                   today=today, history=history, report=report)

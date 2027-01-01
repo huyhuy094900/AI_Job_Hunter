@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 
 from main import main
+from src.collectors.common import CollectionReport
 from src.filters import Reason, filter_jobs, load_config
 from src.models import Job
 from src.parsers.itviec import parse_itviec_detail, parse_itviec_search
+from src.parsers.posting import PostingMismatch
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -117,6 +119,85 @@ def test_salary_range_and_multiple_locations():
     assert job.location == "Đà Nẵng, Hà Nội" and job.salary == "500–800 USD MONTH"
 
 
+def test_numeric_identifier_needs_full_posting_url_and_preserves_slug():
+    base = Job('ITviec', 'demo-001', POST['title'], url='https://itviec.com/viec-lam-it/demo-001',
+               estimated_posted_at=TODAY)
+    post = POST | {'identifier': {'value': 42}, 'url': '/it-jobs/demo-001?lab_feature=x',
+                   'datePosted': '2026-05-10', 'description': 'Python & SQL'}
+    job = parse_itviec_detail(script([POST, post]), base)
+    assert job.job_id == base.job_id and job.url == base.url and job.description == 'Python & SQL'
+    assert job.posted_at == date(2026, 5, 10) and job.estimated_posted_at is None
+    for bad in ({'url': None}, {'url': '/it-jobs/another-001'}, {'url': 'https://other.example/it-jobs/demo-001'},
+                {'identifier': 'different-slug'}):
+        with pytest.raises(ValueError):
+            parse_itviec_detail(script(post | bad), base)
+    canonical = f'<link rel="canonical" href="{base.url}">'
+    assert parse_itviec_detail(canonical + script(post | {'url': None}), base).job_id == base.job_id
+    with pytest.raises(ValueError):
+        parse_itviec_detail(canonical + script(post | {'url': None, 'title': 'Other'}), base)
+    with pytest.raises(ValueError):
+        parse_itviec_detail(canonical.replace('demo-001', 'another-001') + script(post), base)
+    with pytest.raises(ValueError, match='duy nhất'):
+        parse_itviec_detail(script([post, post | {'identifier': 43}]), base)
+
+
+def test_itviec_missing_url_matches_apply_action_or_canonical_normalized_title():
+    base = Job('ITviec', 'demo-001', 'AI Engineer (AI Agent, LLM)',
+               url='https://itviec.com/viec-lam-it/demo-001')
+    canonical = '<link rel="canonical" href="https://itviec.com/viec-lam-it/demo-001">'
+    no_id = {'@type': 'JobPosting', 'title': 'AI Engineer AI Agent, LLM',
+             'datePosted': '2026-05-10', 'description': 'Xây dựng hệ thống AI Agent bằng Python và LLM.'}
+    apply_action = {'@type': 'ApplyAction',
+                    'target': 'https://itviec.com/job/demo-001/job_applications/new'}
+    # Real ITviec shape: no url/identifier, parentheses stripped in title, ApplyAction carries exact slug.
+    job = parse_itviec_detail(canonical + script(no_id | {'potentialAction': apply_action}), base)
+    assert job.job_id == base.job_id and job.url == base.url and job.posted_at == date(2026, 5, 10)
+    # Relative target, trailing slash, tracking query, and multiple postings on the same page.
+    other = no_id | {'title': 'Other', 'potentialAction': {'@type': 'ApplyAction',
+                     'target': '/job/another-002/job_applications/new'}}
+    rel_action = {'@type': 'ApplyAction', 'target': '/job/demo-001/job_applications/new/?utm_source=x'}
+    assert parse_itviec_detail(script([other, no_id | {'potentialAction': rel_action}]), base).job_id == base.job_id
+    # Numeric identifier + ApplyAction without url still preserves slug.
+    assert parse_itviec_detail(script(no_id | {'identifier': 42, 'potentialAction': apply_action}), base).job_id == base.job_id
+    # Canonical fallback with punctuation-normalized title, /it-jobs/, trailing slash, tracking params.
+    alt_canon = '<link rel="canonical" href="https://www.itviec.com/it-jobs/demo-001/?utm_source=x">'
+    assert parse_itviec_detail(alt_canon + script(no_id), base).job_id == base.job_id
+    # Reject conflicting/external ApplyAction, external canonical, unrelated title, or multi-posting without url.
+    for html in (
+        canonical + script(no_id | {'potentialAction': {'@type': 'ApplyAction',
+                           'target': 'https://itviec.com/job/another-002/job_applications/new'}}),
+        canonical + script(no_id | {'potentialAction': {'@type': 'ApplyAction',
+                           'target': 'https://other.example/job/demo-001/job_applications/new'}}),
+        canonical + script(no_id | {'identifier': 'different-slug', 'potentialAction': apply_action}),
+        '<link rel="canonical" href="https://other.example/viec-lam-it/demo-001">' + script(no_id),
+        canonical + script([no_id, no_id | {'title': 'Second'}]),
+    ):
+        with pytest.raises(PostingMismatch):
+            parse_itviec_detail(html, base)
+
+
+def test_posting_mismatch_diagnostic_is_minimal_and_safe(caplog):
+    base = Job('ITviec', 'demo-001', 'AI Engineer (AI Agent, LLM)',
+               url='https://itviec.com/viec-lam-it/demo-001')
+    html = (
+        '<link rel="canonical" href="https://itviec.com/viec-lam-it/another-002?token=secret123">'
+        + script({'@type': 'JobPosting', 'title': 'Other Role',
+                  'url': 'https://itviec.com/it-jobs/another-002?token=secret456',
+                  'description': '<p>SECRET_JD_BODY_TEXT</p>'})
+    )
+    report = CollectionReport()
+    with caplog.at_level('WARNING', logger='src.collectors.common'):
+        decision = report.detail(base, html, load_config(), TODAY)
+    assert decision.reason == Reason.REVIEW and decision.detail == 'URL/ID không khớp'
+    assert report.counts['Mismatch'] == 1
+    msg = '\n'.join(caplog.messages)
+    for field in ('listing_id=demo-001', 'listing_path=/viec-lam-it/demo-001',
+                  'jsonld_id=—', 'jsonld_path=/it-jobs/another-002 (?query)',
+                  'canonical_path=/viec-lam-it/another-002 (?query)', 'postings=1', 'reason='):
+        assert field in msg
+    assert 'secret123' not in msg and 'secret456' not in msg and 'SECRET_JD_BODY_TEXT' not in msg
+
+
 def test_unrelated_or_ambiguous_details():
     first = parse_itviec_search(SEARCH)[0]
     with pytest.raises(ValueError, match="không khớp"):
@@ -154,4 +235,6 @@ def test_cli_offline_flow(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Total jobs: 4" in output and "Passed filters: 1" in output
     assert "Wrong experience: 1" in output and "Need more information: 2" in output
-    assert "- Python & SQL" in output and "chưa có file JD" in output
+    assert "- Python & SQL" not in output and "chưa có file JD" in output
+    assert "Chi tiết khớp | JD: 16 từ" in output and "Thu thập: 5 | Trùng: 1" in output
+    assert "Thiếu JD: 2" in output and "Đủ điều kiện chấm: 1" in output

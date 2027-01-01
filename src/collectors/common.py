@@ -1,5 +1,6 @@
-"""HTTP có điều kiện và quy trình lọc chung cho ITviec, TopDev."""
+"""HTTP có điều kiện và quy trình lọc chung cho các nguồn tuyển dụng."""
 
+import logging
 import math
 import time
 import warnings
@@ -12,13 +13,18 @@ from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from src.filters import Decision, Reason, check_description, filter_jobs
+from src.filters import Decision, Reason, check_description, filter_jobs, has_description
 from src.models import Job
-from src.parsers.posting import parse_detail, validate_url
+from src.parsers.posting import PostingExpired, PostingMismatch, parse_detail, unique_jobs, validate_url
 
 
 _AGENT = "JobSearchClient"
 _MAX_BYTES = 2 * 1024 * 1024
+_LOG = logging.getLogger(__name__)
+
+
+class CollectionError(RuntimeError):
+    """Safe to display: never includes a response body, URL or exception text from a service."""
 
 
 def _retry_seconds(value: str) -> int:
@@ -30,7 +36,7 @@ def _retry_seconds(value: str) -> int:
             return max(0, math.ceil(when.timestamp() - time.time()))
     except (ValueError, TypeError, OverflowError, OSError):
         pass
-    raise ConnectionError("Retry-After không hợp lệ; dừng nguồn, không tự thử lại")
+    raise CollectionError("Retry-After không hợp lệ; dừng nguồn, không tự thử lại")
 
 
 class Client:
@@ -81,7 +87,7 @@ class Client:
 
     def _get(self, target: str, content_type: str) -> str:
         if not self.remaining:
-            raise ConnectionError("Đã hết hạn mức request của lượt này")
+            raise CollectionError("Đã hết hạn mức request của lượt này")
         delay = self.next_request - time.monotonic()
         if delay > 0:
             time.sleep(delay)
@@ -91,22 +97,26 @@ class Client:
             retry = response.getheader("Retry-After")
             if retry is not None:
                 seconds = _retry_seconds(retry.strip())
-                raise ConnectionError(f"HTTP {response.status}: dừng nguồn, chờ ít nhất {seconds} giây trước khi thử lại")
+                raise CollectionError(f"HTTP {response.status}: dừng nguồn, chờ ít nhất {seconds} giây trước khi thử lại")
             if response.status != 200:
-                raise ConnectionError(f"HTTP {response.status}: dừng nguồn, không chuyển hướng hay thử lại")
+                raise CollectionError(f"HTTP {response.status}: dừng nguồn, không chuyển hướng hay thử lại")
             if response.headers.get_content_type() != content_type:
-                raise ValueError("Sai kiểu nội dung HTTP")
+                raise CollectionError("Sai kiểu nội dung HTTP")
             raw = response.read(_MAX_BYTES + 1)
             if len(raw) > _MAX_BYTES:
-                raise ValueError("Phản hồi vượt 2 MiB")
+                raise CollectionError("Phản hồi HTTP vượt 2 MiB")
             if response.length:
-                raise ConnectionError("Phản hồi HTTP bị ngắt trước khi đủ Content-Length")
+                raise CollectionError("Phản hồi HTTP bị ngắt trước khi đủ Content-Length")
             self.next_request = time.monotonic() + self.interval
             return raw.decode("utf-8-sig")
 
 
-def check_detail(job: Job, html: str, config: dict, today: date) -> Decision:
-    job = parse_detail(html, job.source, job)
+def check_detail(job: Job, html: str, config: dict, today: date,
+                 parse_detail_fn: Callable[[str, Job, date], Job] | None = None) -> Decision:
+    if parse_detail_fn:
+        job = parse_detail_fn(html, job, today)
+    else:
+        job = parse_detail(html, job.source, job, today=today)
     checked = filter_jobs([job], config, today=today)[0]
     return check_description(checked)
 
@@ -115,75 +125,139 @@ def check_detail(job: Job, html: str, config: dict, today: date) -> Decision:
 class CollectionReport:
     counts: Counter = field(default_factory=Counter)
     rejected: set[str] = field(default_factory=set)
+    ready: list[Job] = field(default_factory=list)
+    seen: set[str] = field(default_factory=set)
+    matched_details: set[str] = field(default_factory=set)
+    on_decision: Callable[[Decision], None] | None = None
+
+    def detail(self, job: Job, html: str, config: dict, today: date,
+               parse_detail_fn: Callable[[str, Job, date], Job] | None = None) -> Decision:
+        self.counts['Details'] += 1
+        try:
+            result = check_detail(job, html, config, today, parse_detail_fn=parse_detail_fn)
+        except PostingExpired as exc:
+            return Decision(job, Reason.OLD, str(exc))
+        except PostingMismatch as exc:
+            self.counts['Mismatch'] += 1
+            if exc.diagnostic:
+                _LOG.warning("PostingMismatch: %s", exc.diagnostic)
+            return Decision(job, Reason.REVIEW, 'URL/ID không khớp')
+        except ValueError:
+            self.counts['Parser'] += 1
+            return Decision(job, Reason.REVIEW, 'parser không đọc được JobPosting chi tiết')
+        self.matched_details.add(job.job_id)
+        return result
+
+    def listings(self, jobs: list[Job]) -> list[Job]:
+        self.counts['Collected'] += len(jobs)
+        new = [j for j in unique_jobs(jobs) if j.job_id not in self.seen]
+        self.counts['Duplicates'] += len(jobs) - len(new)
+        self.seen.update(j.job_id for j in new)
+        return new
+
+    def record(self, result: Decision) -> None:
+        if self.on_decision:
+            self.on_decision(result)
+        job, reason = result.job, result.reason
+        if reason == Reason.PASSED:
+            self.ready.append(job)
+            self.counts['Ready'] += 1
+            return
+        self.rejected.add(job.job_id)
+        if reason == Reason.REVIEW:
+            self.counts['Missing Data'] += 1
+            self.counts['Missing Date'] += job.posted_at is None
+            self.counts['Missing JD'] += not has_description(job)
+        else:
+            self.counts['Filtered'] += 1
+            self.counts[reason] += 1
+
+    def diagnostics(self) -> str:
+        c = self.counts
+        return (f"Thu thập: {c['Collected']} | Trùng: {c['Duplicates']} | Sai địa điểm: {c[Reason.LOCATION]} | "
+                f"Sai cấp độ/kinh nghiệm: {c[Reason.EXPERIENCE]} | Thiếu ngày: {c['Missing Date']} | "
+                f"Thiếu JD: {c['Missing JD']} | Lệch URL/ID: {c['Mismatch']} | Lỗi parser JD: {c['Parser']} | "
+                f"Đủ điều kiện chấm: {c['Ready']}")
 
 
 def prepare_jobs(jobs: list[Job], config: dict, today: date, history, report: CollectionReport,
-                 client: Client | None = None) -> list[Job]:
+                 client: Client | None = None,
+                 parse_detail_fn: Callable[[str, Job, date], Job] | None = None) -> list[Job]:
     """Search cards need a verified detail page. Offline fixtures already contain JDs."""
     stats = report.counts
-    stats['Collected'] += len(jobs)
-    unique = {}
-    for job in jobs:
-        if job.job_id not in unique or not unique[job.job_id].url:
-            unique[job.job_id] = job
-    stats['Duplicates'] += len(jobs) - len(unique)
-    ready = []
-    for decision in filter_jobs(list(unique.values()), config, today=today):
+    for decision in filter_jobs(report.listings(jobs), config, today=today):
         job = decision.job
-        if (decision.reason not in (Reason.PASSED, Reason.REVIEW)
-                or job.posted_at and (today - job.posted_at).days > config['max_age_days']):
-            stats['Filtered'] += 1
-            report.rejected.add(job.job_id)
+        if decision.reason not in (Reason.PASSED, Reason.REVIEW):
+            report.record(decision)
             continue
-        previous = history(job.job_id) if history else None
+        if job.posted_at and (today - job.posted_at).days > config['max_age_days']:
+            report.record(Decision(job, Reason.OLD))
+            continue
+        try:
+            previous = history(job.job_id) if history else None
+        except (OSError, RuntimeError, ValueError):
+            raise CollectionError('Database: không đọc được lịch sử Supabase. Kiểm tra kết nối và quyền SELECT.') from None
         if previous and (previous.get('user_status') or previous.get('notified_at') or previous.get('scored_at')):
             stats['History'] += 1
             continue
         if client is None:
-            result = check_description(decision)
-        else:
-            if not job.url or not job.url.startswith(client.prefix):
-                stats['Missing Data'] += 1
-                report.rejected.add(job.job_id)
-                continue
-            try:
-                html = client.html(job.url)
-                stats['Details'] += 1
-                try:
-                    result = check_detail(job, html, config, today)
-                except ValueError:
-                    stats['Missing Data'] += 1
-                    report.rejected.add(job.job_id)
-                    continue
-            except (OSError, HTTPException, ValueError, RuntimeError, OverflowError) as exc:
-                if not ready:
-                    raise
-                stats['Partial'] += 1
-                warnings.warn(f"Dừng {client.source}: {exc}. Kết quả chưa đầy đủ.", stacklevel=2)
-                break
-        if result.reason == Reason.PASSED:
-            ready.append(result.job)
-        else:
-            stats['Missing Data' if result.reason == Reason.REVIEW else 'Filtered'] += 1
-            report.rejected.add(job.job_id)
-    return ready
+            report.record(check_description(decision))
+            continue
+        if not job.url or not job.url.startswith(client.prefix):
+            stats['Mismatch'] += bool(job.url)
+            report.record(Decision(job, Reason.REVIEW, 'URL ngoài phạm vi chi tiết đã duyệt'))
+            continue
+        report.record(report.detail(job, client.html(job.url), config, today, parse_detail_fn=parse_detail_fn))
+    return report.ready
+
+
+def collection_hint(exc: Exception) -> str:
+    if isinstance(exc, CollectionError):
+        return str(exc)
+    if isinstance(exc, PermissionError):
+        return 'HTTP: robots.txt, trang lỗi hoặc kiểm soát truy cập; dừng nguồn'
+    if isinstance(exc, TimeoutError):
+        return 'HTTP: hết thời gian chờ (timeout)'
+    if isinstance(exc, (OSError, HTTPException, UnicodeError)):
+        return 'HTTP: lỗi kết nối hoặc phản hồi không hợp lệ'
+    if isinstance(exc, ValueError):
+        return 'Parser: không đọc được cấu trúc HTML danh sách'
+    return 'Lỗi thu thập, chưa xác định được kết quả'
 
 
 def collect(config: dict, source: str, parse_search: Callable[[str], list[Job]], *,
             today: date | None, history: Callable[[str], dict | None] | None,
-            report: CollectionReport | None = None) -> list[Job]:
-    """One page per keyword. Optional history accepts database.get_job, never opens the DB by default."""
+            report: CollectionReport | None = None,
+            parse_detail_fn: Callable[[str, Job, date], Job] | None = None) -> list[Job]:
+    """Finish each keyword before the next request can stop this source."""
     today = today or date.today()
-    client = Client(source, config.get(source.casefold()))
+    report = report or CollectionReport()
+    try:
+        client = Client(source, config.get(source.casefold()))
+    except ValueError as exc:
+        raise CollectionError(f'Cấu hình: {exc}') from None
+    completed_keyword = False
+    missing_urls = []
     try:
         client.check_robots()
-        jobs = []
         for keyword in dict.fromkeys(k.strip() for k in config["search_keywords"]):
             term = "-".join(keyword.lower().split()) if source == "ITviec" else keyword
             url = client.template.replace("{keyword}", quote(term, safe=""))
-            jobs.extend(parse_search(client.html(url)))
-        return prepare_jobs(jobs, config, today, history, report or CollectionReport(), client)
+            html = client.html(url)
+            jobs = parse_search(html)
+            # A later keyword may supply the missing URL. Defer only cards that cannot be fetched.
+            missing_urls.extend(job for job in jobs if not job.url)
+            prepare_jobs([job for job in jobs if job.url], config, today, history, report, client,
+                         parse_detail_fn=parse_detail_fn)
+            completed_keyword = True
     except (OSError, HTTPException, ValueError, RuntimeError, OverflowError) as exc:
-        raise RuntimeError(f"dừng thu thập: {exc}") from exc
+        hint = collection_hint(exc)
+        if not report.ready and not completed_keyword:
+            raise CollectionError(hint) from None
+        report.counts['Partial'] += 1
+        warnings.warn(f"Dừng {source}: {hint}. Kết quả chưa đầy đủ.", stacklevel=2)
     finally:
         client.connection.close()
+    for job in report.listings(missing_urls):
+        report.record(Decision(job, Reason.REVIEW, 'thiếu URL công việc'))
+    return report.ready

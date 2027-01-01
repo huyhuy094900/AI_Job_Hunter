@@ -7,7 +7,7 @@ create schema job_hunter;
 revoke all on schema job_hunter from public, anon, authenticated, service_role;
 
 create table job_hunter.jobs (
-    source text not null check (source in ('ITviec', 'TopDev')),
+    source text not null check (source in ('ITviec', 'TopDev', 'Glints', 'CareerLink', 'JobsGO')),
     source_job_id text not null check (btrim(source_job_id) <> ''),
     job_id text generated always as (lower(source) || ':' || source_job_id) stored primary key,
     title text not null check (btrim(title) <> ''),

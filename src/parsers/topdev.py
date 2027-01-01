@@ -69,7 +69,7 @@ def _record(row: dict) -> dict:
     }
 
 
-def parse_topdev_search(html: str) -> list[Job]:
+def parse_topdev_search(html: str, *, deduplicate: bool = True) -> list[Job]:
     """Chỉ trả danh sách rỗng khi có mảng jobs rỗng rõ ràng."""
     chunks = []
     for script in document(html).find_all("script"):
@@ -85,7 +85,7 @@ def parse_topdev_search(html: str) -> list[Job]:
             continue
         # Các danh sách bên lề cũng có khóa jobs nhưng không có job_category_id.
         if all(isinstance(row, dict) and "job_category_id" in row for row in rows):
-            return listing_jobs([_record(row) for row in rows], "TopDev")
+            return listing_jobs([_record(row) for row in rows], "TopDev", deduplicate=deduplicate)
     if empty:
         return []
     raise ValueError("Không nhận diện được danh sách kết quả tìm kiếm TopDev")

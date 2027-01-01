@@ -110,6 +110,21 @@ def get_job(job_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def list_qualified_jobs(since, today, threshold: float, ids: list[str] | None = None) -> list[dict]:
+    if ids == []:
+        return []
+    sql = """
+        select * from job_hunter.jobs
+        where scored_at is not null and eligible is true and ai_score between %s and 10
+          and posted_at between %s and %s and (user_status is null or user_status = 'saved')
+    """
+    params = (threshold, since, today)
+    if ids is not None:
+        sql += ' and job_id = any(%s)'
+        params += (ids,)
+    return _query(sql + ' order by ai_score desc, job_id', params)
+
+
 def list_pending_jobs(since, today) -> list[dict]:
     return _query("""
         select * from job_hunter.jobs

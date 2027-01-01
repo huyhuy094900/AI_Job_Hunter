@@ -2,17 +2,21 @@
 
 import json
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from src.collectors.common import check_detail as check_detail, collect
 from src.models import Job
-from src.parsers.itviec import parse_itviec_job, parse_itviec_search
+from src.parsers.itviec import VIETNAM, parse_itviec_job, parse_itviec_search
 
 
 def search_itviec(config: dict, *, today: date | None = None,
                   history: Callable[[str], dict | None] | None = None, report=None) -> list[Job]:
-    return collect(config, "ITviec", parse_itviec_search, today=today, history=history, report=report)
+    def parse_page(html: str) -> list[Job]:
+        return parse_itviec_search(html, deduplicate=False, collected_at=datetime.now(VIETNAM))
+
+    return collect(config, "ITviec", parse_page, today=today or datetime.now(VIETNAM).date(),
+                   history=history, report=report)
 
 
 def load_itviec_jobs(path: Path) -> tuple[list[Job], list[str]]:

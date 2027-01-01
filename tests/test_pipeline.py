@@ -67,10 +67,15 @@ def test_cached_result_cannot_mask_failed_new_scores(monkeypatch, tmp_path, caps
 
 
 def test_cli_disabled_not_empty(monkeypatch, capsys):
+    config = load_config()
+    for key in ('itviec', 'glints', 'careerlink', 'jobsgo'):
+        config[key] = config[key] | {'access_approved': False}
+    monkeypatch.setattr(main, 'load_config', lambda: config)
     monkeypatch.setattr(sys, 'argv', ['main.py', 'run', '--limit', '5'])
     assert main.main() == 1
     out = capsys.readouterr().out
-    assert 'ITviec: HTTP pending' in out and 'TopDev: HTTP pending' in out
+    for name in ('ITviec', 'Glints', 'CareerLink', 'JobsGO'):
+        assert f'{name}: HTTP pending' in out
     assert 'không có kết quả' not in out and 'Qualified: 0' not in out
 
 
@@ -143,8 +148,9 @@ def test_pending_cannot_override_new_rejection_or_user_choice(monkeypatch):
     assert all('ai_score' not in db.rows['itviec:' + key] for key in 'bcde')
 
 
-def test_access_denied_stops_source_but_keeps_first_detail(monkeypatch):
-    config = load_config() | {'search_keywords': ['AI']}
+@pytest.mark.parametrize('stop_at', ['/viec-lam-it/b', '/viec-lam-it/nlp'])
+def test_access_denied_stops_source_but_keeps_first_detail(monkeypatch, stop_at):
+    config = load_config() | {'search_keywords': ['AI', 'NLP', 'LLM']}
     config['itviec']['access_approved'] = True
     calls = []
 
@@ -152,13 +158,13 @@ def test_access_denied_stops_source_but_keeps_first_detail(monkeypatch):
         calls.append(target)
         if target == '/robots.txt':
             return 'User-agent: *\nAllow: /'
-        if target == '/it-jobs/ai':
+        if target == '/viec-lam-it/ai':
             return ''.join(f"""<article data-search--job-selection-job-slug-value='{key}'>
-                <h3 data-search--job-selection-target='jobTitle'>AI Intern</h3>
-                <span data-job-location='Hanoi'>Hanoi</span></article>""" for key in 'abc')
-        if target == '/it-jobs/b':
+                <h3 data-search--job-selection-target='jobTitle'><a href='/viec-lam-it/{key}'>AI Intern</a></h3>
+                <span data-job-location='Hanoi'>Hanoi</span></article>""" for key in ('abc' if stop_at.endswith('/b') else 'a'))
+        if target == stop_at:
             return '<title>Access Denied</title>'
-        assert target == '/it-jobs/a'
+        assert target == '/viec-lam-it/a'
         posting = {'@type': 'JobPosting', 'identifier': 'a', 'datePosted': '2026-05-10',
                    'description': 'Dùng Python để huấn luyện mô hình phân loại ảnh.'}
         return f'<script type="application/ld+json">{json.dumps(posting)}</script>'
@@ -168,13 +174,27 @@ def test_access_denied_stops_source_but_keeps_first_detail(monkeypatch):
     with pytest.warns(UserWarning, match='chưa đầy đủ'):
         jobs = pipeline.search_itviec(config, today=date(2026, 5, 12), report=report)
     assert [job.job_id for job in jobs] == ['itviec:a']
-    assert report.counts['Partial'] == 1 and calls[-1] == '/it-jobs/b'
+    assert report.counts['Partial'] == 1
+    assert calls == ['/robots.txt', '/viec-lam-it/ai', '/viec-lam-it/a', stop_at]
 
 
-def test_real_collector_path_with_fake_http_and_one_timeout(monkeypatch, tmp_path):
+def test_history_failure_is_not_an_http_or_parser_error(monkeypatch, capsys):
+    def fail(self, job_id):
+        raise RuntimeError('private diagnostics')
+
+    monkeypatch.setattr(pipeline.MockDatabase, 'get_job', fail)
+    result = pipeline.run_pipeline(load_config(), mock=True)
+    out, err = capsys.readouterr()
+    assert not result.available and 'Database' in out and 'Supabase' in out
+    assert 'private diagnostics' not in out + err and 'không có kết quả' not in out
+
+
+def test_real_collector_path_with_fake_http_and_one_timeout(monkeypatch, tmp_path, capsys):
     config = load_config() | {'search_keywords': ['AI', 'NLP']}
     config['itviec']['access_approved'] = True
-    config['topdev'].update(access_approved=True, detail_url_prefix='https://topdev.vn/jobs/')
+    config['glints']['access_approved'] = True
+    config['careerlink']['access_approved'] = False
+    config['jobsgo']['access_approved'] = False
     db = pipeline.MockDatabase()
     monkeypatch.setattr(pipeline, 'database', db)
     monkeypatch.setattr(pipeline, 'profile_path', lambda: pipeline.FIXTURES / 'mock_profile.json')
@@ -185,13 +205,13 @@ def test_real_collector_path_with_fake_http_and_one_timeout(monkeypatch, tmp_pat
 
     def get(client, target, content_type):
         calls.append(target)
-        if client.source == 'TopDev':
+        if client.source == 'Glints':
             raise TimeoutError('timeout')
         if target == '/robots.txt':
             return 'User-agent: *\nAllow: /'
-        if target in ('/it-jobs/ai', '/it-jobs/nlp'):
+        if target in ('/viec-lam-it/ai', '/viec-lam-it/nlp'):
             return """<article data-search--job-selection-job-slug-value='101'>
-                <h3 data-search--job-selection-target='jobTitle'>AI Intern</h3>
+                <h3 data-search--job-selection-target='jobTitle'><a href='/viec-lam-it/101'>AI Intern</a></h3>
                 <span data-job-location='Hanoi'>Hanoi</span></article>"""
         posting = {'@type': 'JobPosting', 'identifier': '101', 'datePosted': '2026-05-10',
                    'description': 'Dùng Python để huấn luyện mô hình phân loại ảnh.'}
@@ -199,8 +219,9 @@ def test_real_collector_path_with_fake_http_and_one_timeout(monkeypatch, tmp_pat
 
     monkeypatch.setattr(Client, '_get', get)
     result = pipeline.run_pipeline(config, today=date(2026, 5, 12), confirm_services=True)
-    assert result.sources == {'ITviec': 'ok', 'TopDev': 'error'}
-    assert result.stats['Duplicates'] == 1 and calls.count('/it-jobs/101') == 1
+    assert result.sources == {'ITviec': 'ok', 'Glints': 'error', 'CareerLink': 'disabled', 'JobsGO': 'disabled'}
+    assert 'Glints: HTTP: hết thời gian chờ' in capsys.readouterr().out
+    assert result.stats['Duplicates'] == 1 and calls.count('/viec-lam-it/101') == 1
     assert [job.job_id for job, _ in result.ready] == ['itviec:101']
     again = pipeline.run_pipeline(config, today=date(2026, 5, 12), confirm_services=True)
-    assert not again.ready and calls.count('/it-jobs/101') == 1
+    assert not again.ready and calls.count('/viec-lam-it/101') == 1

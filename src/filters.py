@@ -86,7 +86,10 @@ def _required_experience(description: str) -> str | None:
                 continue
             before = _words(folded[:duration.start()])
             after = _words(folded[duration.end():])
-            if re.search(r"\b(?:khong yeu cau|khong can|toi da|up to|at most|uu tien|cong ty co|company has)$", before):
+            if re.search(r"\b(?:uu tien(?: ung vien)?(?: da)?(?: co)?(?: tu| it nhat| toi thieu)?|"
+                         r"prefer(?:red)?(?: candidates?)?(?: with)?)$", before):
+                continue
+            if re.search(r"\b(?:khong yeu cau|khong can|toi da|up to|at most|cong ty co|company has)$", before):
                 continue
             if re.search(r"\b(?:la (?:mot )?loi the|khong bat buoc|preferred|optional|a plus)\b", after):
                 continue
@@ -140,7 +143,7 @@ def _evaluate(job: Job, config: dict, today: date) -> Decision:
     if not (_match(level, allowed) or _jd_level(jd, allowed) or _match(job.title, allowed)):
         missing.append("chưa rõ cấp độ")
     if job.posted_at is None:
-        missing.append("thiếu ngày đăng")
+        missing.append("chưa có ngày đăng chính xác" if job.estimated_posted_at else "thiếu ngày đăng")
     elif job.posted_at > today:
         missing.append("ngày đăng sau ngày đối chiếu")
     if missing:
@@ -152,13 +155,17 @@ def _evaluate(job: Job, config: dict, today: date) -> Decision:
     return Decision(job, Reason.PASSED)
 
 
+def has_description(job: Job) -> bool:
+    jd = (job.description or "").strip()
+    # ponytail: Sàng lọc đoạn ngắn/cắt cụt; hiệu chỉnh khi có mẫu thật được phép.
+    return len(jd.split()) >= 10 and jd.casefold() != job.title.casefold() and not jd.endswith(("...", "…"))
+
+
 def check_description(checked: Decision) -> Decision:
     if checked.reason != Reason.PASSED:
         return checked
     job = checked.job
-    jd = (job.description or "").strip()
-    # ponytail: Sàng lọc đoạn ngắn/cắt cụt; hiệu chỉnh khi có mẫu thật được phép.
-    if len(jd.split()) < 10 or jd.casefold() == job.title.casefold() or jd.endswith(("...", "…")):
+    if not has_description(job):
         return Decision(job, Reason.REVIEW, "thiếu mô tả công việc đáng tin cậy")
     if not job.url:
         return Decision(job, Reason.REVIEW, "thiếu URL công việc")

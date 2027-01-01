@@ -5,12 +5,16 @@ from collections import Counter
 from dataclasses import dataclass, field, fields
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from src import database
 from src.ai.job_matcher import Match, match_jobs
 from src.ai.resume_parser import profile_path, validate_profile
-from src.collectors.common import CollectionReport, prepare_jobs
+from src.collectors.careerlink import search_careerlink
+from src.collectors.common import CollectionReport, collection_hint, prepare_jobs
+from src.collectors.glints import search_glints
 from src.collectors.itviec import search_itviec
+from src.collectors.jobsgo import search_jobsgo
 from src.collectors.topdev import search_topdev
 from src.filters import Reason, check_description, filter_jobs
 from src.models import Job, load_jobs, parse_job
@@ -71,7 +75,19 @@ def _mock_generate(instruction, contents, schema):
     return json.dumps(rows)
 
 
-def _stored_job(row, *, mock: bool) -> Job:
+def save_summary(result: PipelineResult) -> None:
+    """Keep only counts and IDs; /jobs always reads the actual postings from Supabase."""
+    directory = profile_path().parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with NamedTemporaryFile(dir=directory, mode='w', encoding='utf-8', delete_on_close=False) as tmp:
+        json.dump({'collected': result.stats['Collected'], 'ids': [j.job_id for j, _ in result.ready],
+                   'partial': any(s != 'ok' and s != 'empty' for s in result.sources.values())
+                              or bool(result.pending)}, tmp)
+        tmp.close()
+        Path(tmp.name).replace(directory / 'latest_search.json')
+
+
+def stored_job(row, *, mock: bool = False) -> Job:
     data = {f.name: row.get(f.name) for f in fields(Job)}
     if isinstance(data['posted_at'], date):
         data['posted_at'] = data['posted_at'].isoformat()
@@ -90,7 +106,12 @@ def run_pipeline(config: dict, *, today: date | None = None, limit: int = 30,
     today = today or (date(2026, 5, 12) if mock else date.today())
     print(f"[1] Cấu hình: {today} | ngưỡng {config['score_threshold']} | giới hạn chấm mới {limit}")
     active = {}
-    for name, search in (('ITviec', search_itviec), ('TopDev', search_topdev)):
+    sources = (
+        (('ITviec', search_itviec), ('TopDev', search_topdev)) if mock else
+        (('ITviec', search_itviec), ('Glints', search_glints),
+         ('CareerLink', search_careerlink), ('JobsGO', search_jobsgo))
+    )
+    for name, search in sources:
         options = config.get(name.casefold())
         if mock or isinstance(options, dict) and options.get('access_approved') is True:
             active[name] = search
@@ -122,7 +143,9 @@ def run_pipeline(config: dict, *, today: date | None = None, limit: int = 30,
                 jobs = search(config, today=today, history=db.get_job, report=report)
         except (ValueError, RuntimeError, OSError) as exc:
             result.sources[name] = 'error'
-            print(f'{name}: lỗi thu thập ({type(exc).__name__}), kết quả chưa xác định.')
+            print(f'{name}: {collection_hint(exc)} Kết quả chưa xác định.')
+            if counts['Collected']:
+                print(report.diagnostics())
             continue
         finally:
             stats.update(counts)
@@ -130,8 +153,8 @@ def run_pipeline(config: dict, *, today: date | None = None, limit: int = 30,
         fresh.extend(jobs)
         status = 'partial' if counts['Partial'] else 'ok' if counts['Collected'] else 'empty'
         result.sources[name] = status
-        label = {'partial': 'lỗi giữa chừng', 'ok': 'thành công', 'empty': 'không có kết quả'}[status]
-        print(f"{name}: {label} | {counts['Collected']} tin | {len(jobs)} đủ dữ liệu")
+        label = {'partial': 'partial — chưa đầy đủ', 'ok': 'thành công', 'empty': 'không có kết quả'}[status]
+        print(f'{name}: {label} | {report.diagnostics()}')
     if not result.available:
         print('Không nguồn nào hoàn tất tìm kiếm; chưa thể kết luận số tin phù hợp.')
         print(' / '.join(f"{key}: {stats.get(key, '—')}" for key in METRICS))
@@ -151,7 +174,7 @@ def run_pipeline(config: dict, *, today: date | None = None, limit: int = 30,
             db.update_pending(row['job_id'], retry=False)
             continue
         try:
-            job = _stored_job(row, mock=mock)
+            job = stored_job(row, mock=mock)
         except ValueError:
             stats['Missing Data'] += 1
             continue
