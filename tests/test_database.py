@@ -238,3 +238,90 @@ def test_query_failure_after_login(memory, failure, hint):
     with pytest.raises(RuntimeError, match=f"thực hiện truy vấn.*{hint}") as error:
         db.check_connection()
     assert "private server details" not in str(error.value)
+
+
+def test_save_unsave_idempotent_and_notified_untouched(memory):
+    key = JOB.job_id
+    db.upsert_job(JOB)
+    db.save_ai_result(key, 8.0, "Phù hợp", ["Python"], ["Docker"], eligible=True)
+    assert db.save_job(key)
+    assert db.save_job(key)  # Save nhiều lần không tạo bản ghi trùng
+    assert len(db.list_saved_jobs()) == 1
+    assert db.get_job(key)["notified_at"] is None
+    assert db.unsave_job(key)
+    assert db.get_job(key)["user_status"] is None
+    assert db.get_job(key)["notified_at"] is None
+    assert not db.unsave_job(key)
+    assert db.list_saved_jobs() == []
+    # Bỏ lưu không ghi đè skipped hay applied
+    assert db.skip_job(key)
+    assert not db.unsave_job(key)
+    assert db.get_job(key)["user_status"] == "skipped"
+
+
+def test_applied_timestamp_preserved_and_protected(memory):
+    older = replace(JOB, source_job_id="old-1", posted_at=date(2025, 1, 1))
+    newer = replace(JOB, source="TopDev", source_job_id="new-2", posted_at=date(2025, 2, 1))
+    db.upsert_job(older)
+    db.upsert_job(newer)
+    assert db.mark_applied(older.job_id)
+    memory.execute("update job_hunter.jobs set applied_at = %s where job_id = %s",
+                   ("2026-01-10 02:30:00", older.job_id))
+    assert db.mark_applied(newer.job_id)
+    memory.execute("update job_hunter.jobs set applied_at = %s where job_id = %s",
+                   ("2026-02-20 08:45:00", newer.job_id))
+    # Nhấn applied nhiều lần không đổi applied_at, không bị save/unsave/skip ghi đè
+    assert not db.mark_applied(older.job_id)
+    assert not db.save_job(older.job_id)
+    assert not db.unsave_job(older.job_id)
+    assert not db.skip_job(older.job_id)
+    assert db.get_job(older.job_id)["applied_at"] == "2026-01-10 02:30:00"
+    assert db.get_job(older.job_id)["user_status"] == "applied"
+    assert db.get_job(older.job_id)["notified_at"] is None
+    # Sắp xếp mới đến cũ và không lọc theo tuổi tin 30 ngày
+    applied = db.list_applied_jobs()
+    assert [row["job_id"] for row in applied] == [newer.job_id, older.job_id]
+
+
+def test_stats_counts_without_loading_descriptions(memory):
+    assert db.get_stats(6.5) == {
+        "total": 0, "qualified": 0, "notified": 0, "saved": 0, "applied": 0, "skipped": 0,
+    }
+    cases = [
+        ("a", 8.5, True, True, "saved"),
+        ("b", 7.0, True, True, "applied"),
+        ("c", 6.5, True, False, "skipped"),
+        ("d", 9.0, False, False, None),   # không eligible dù điểm cao
+        ("e", 6.4, True, False, None),    # dưới ngưỡng 6.5
+        ("f", None, None, False, None),   # chưa chấm điểm
+    ]
+    for key, score, eligible, notified, status in cases:
+        job = replace(JOB, source_job_id=key, description="X" * 5000)
+        db.upsert_job(job)
+        if score is not None:
+            db.save_ai_result(job.job_id, score, "Đánh giá", ["Python"], [], eligible=eligible)
+        if notified:
+            db.mark_notified(job.job_id)
+        if status == "saved":
+            db.save_job(job.job_id)
+        elif status == "applied":
+            db.mark_applied(job.job_id)
+        elif status == "skipped":
+            db.skip_job(job.job_id)
+    assert db.get_stats(6.5) == {
+        "total": 6, "qualified": 3, "notified": 2, "saved": 1, "applied": 1, "skipped": 1,
+    }
+    with pytest.raises(ValueError, match="0 đến 10"):
+        db.get_stats(-1)
+    with pytest.raises(ValueError, match="0 đến 10"):
+        db.get_stats(True)
+
+
+def test_pipeline_cannot_overwrite_user_status(memory):
+    key = JOB.job_id
+    db.upsert_job(JOB, ready_for_scoring=True)
+    assert db.skip_job(key)
+    assert db.list_pending_jobs(JOB.posted_at, JOB.posted_at) == []
+    assert not db.save_ai_result(key, 9.5, "Ghi đè", ["Python"], [], eligible=True)
+    assert db.get_job(key)["user_status"] == "skipped"
+    assert db.get_job(key)["scored_at"] is None

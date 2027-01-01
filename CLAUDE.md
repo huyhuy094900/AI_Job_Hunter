@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Trợ lý tìm việc cá nhân cho một người dùng. Hệ thống tìm và đánh giá tin tuyển dụng; người dùng quyết định ứng tuyển và tự gửi hồ sơ. Chạy cục bộ trước, chỉ triển khai lên cloud khi được yêu cầu.
 
-Chỉ thực hiện giai đoạn người dùng yêu cầu. Giai đoạn 05 kết thúc với parser và bộ thu thập ITviec, TopDev đã kiểm thử ngoại tuyến. HTTP **pending** cho từng nguồn: giữ `access_approved: false` đến khi xác nhận quyền tự động và đường dẫn. Chưa xác minh HTML hay tin thật. Giai đoạn 06 (Gemini Resume Parser) độc lập với HTTP.
+Chỉ thực hiện giai đoạn người dùng yêu cầu. Giai đoạn 05 kết thúc với parser và bộ thu thập ITviec, TopDev đã kiểm thử ngoại tuyến. HTTP **pending** cho từng nguồn: giữ `access_approved: false` đến khi xác nhận quyền tự động và đường dẫn. Chưa xác minh HTML hay tin thật. Giai đoạn 06 (Gemini Resume Parser) độc lập với HTTP. Giai đoạn 10 hoàn thiện Interactive Job Tracker trên Telegram (`/jobs`, `/saved`, `/applied`, `/stats`, nút Lưu/Bỏ lưu, Bỏ qua, Xác nhận đã ứng tuyển) dùng schema `user_status`/`applied_at` hiện có (không cần SQL migration mới).
 
 ## Công nghệ đã thống nhất
 

@@ -3,7 +3,7 @@ import json
 import socket
 import ssl
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from html import unescape
 from unittest.mock import Mock
 
@@ -54,8 +54,69 @@ def offline(monkeypatch, tmp_path):
 def bot(offline, monkeypatch):
     rows = [row('b', 9), row('c', 6.5), row('a', 9)]
     records = {r['job_id']: r for r in rows}
+    clock = [datetime(2026, 5, 12, 3, 15, tzinfo=timezone.utc)]
+
+    def save_job(job_id):
+        r = records.get(job_id)
+        if not r or r.get('user_status') == 'applied' or r.get('applied_at'):
+            return False
+        r['user_status'] = 'saved'
+        return True
+
+    def unsave_job(job_id):
+        r = records.get(job_id)
+        if not r or r.get('user_status') != 'saved' or r.get('applied_at'):
+            return False
+        r['user_status'] = None
+        return True
+
+    def skip_job(job_id):
+        r = records.get(job_id)
+        if not r or r.get('user_status') == 'applied' or r.get('applied_at'):
+            return False
+        r['user_status'] = 'skipped'
+        return True
+
+    def mark_applied(job_id):
+        r = records.get(job_id)
+        if not r or r.get('user_status') == 'applied' or r.get('applied_at'):
+            return False
+        r['user_status'] = 'applied'
+        r['applied_at'] = clock[0]
+        clock[0] = clock[0] + timedelta(minutes=5)
+        return True
+
+    def list_saved():
+        return [r for r in records.values() if r.get('user_status') == 'saved']
+
+    def list_applied():
+        applied = [r for r in records.values() if r.get('user_status') == 'applied']
+        applied.sort(key=lambda r: (str(r.get('applied_at') or ''), r['job_id']), reverse=True)
+        return applied
+
+    def get_stats(threshold=6.5):
+        vals = list(records.values())
+        return {
+            'total': len(vals),
+            'qualified': sum(
+                1 for r in vals if r.get('scored_at') and r.get('eligible') is True
+                and type(r.get('ai_score')) in (int, float) and threshold <= r['ai_score'] <= 10
+            ),
+            'notified': sum(1 for r in vals if r.get('notified_at')),
+            'saved': sum(1 for r in vals if r.get('user_status') == 'saved'),
+            'applied': sum(1 for r in vals if r.get('user_status') == 'applied'),
+            'skipped': sum(1 for r in vals if r.get('user_status') == 'skipped'),
+        }
+
     monkeypatch.setattr(database, 'list_qualified_jobs', Mock(return_value=rows))
     monkeypatch.setattr(database, 'get_job', Mock(side_effect=records.get))
+    monkeypatch.setattr(database, 'save_job', Mock(side_effect=save_job))
+    monkeypatch.setattr(database, 'unsave_job', Mock(side_effect=unsave_job))
+    monkeypatch.setattr(database, 'skip_job', Mock(side_effect=skip_job))
+    monkeypatch.setattr(database, 'mark_applied', Mock(side_effect=mark_applied))
+    monkeypatch.setattr(database, 'list_saved_jobs', Mock(side_effect=list_saved))
+    monkeypatch.setattr(database, 'list_applied_jobs', Mock(side_effect=list_applied))
+    monkeypatch.setattr(database, 'get_stats', Mock(side_effect=get_stats))
     calls = []
     apps = []
 
@@ -249,3 +310,343 @@ def test_invalid_settings_fail_closed(offline, monkeypatch, name, value):
     with pytest.raises(SystemExit) as exc:
         main.main()
     assert 'bad-secret' not in str(exc.value) and SETTINGS['TELEGRAM_BOT_TOKEN'] not in str(exc.value)
+
+
+def _labels(params):
+    return [[b['text'] for b in line] for line in params.get('reply_markup', {}).get('inline_keyboard', [])]
+
+
+def test_help_and_start_list_tracker_commands(bot):
+    async def scenario(send, records):
+        for cmd in ('/start', '/help'):
+            (_, reply), = await send(cmd)
+            for item in ('/jobs', '/saved', '/applied', '/stats'):
+                assert item in reply['text']
+    bot(scenario)
+
+
+def test_save_unsave_and_replay_protection(bot):
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        assert _labels(card) == [
+            ['🔍 Xem chi tiết JD'],
+            ['⭐ Lưu lại', '❌ Bỏ qua'],
+            ['🚀 Mở trang ứng tuyển'],
+            ['✅ Tôi đã ứng tuyển'],
+            ['1/3', 'Sau ▶️'],
+        ]
+        save_cb = button(card, 'Lưu lại')['callback_data']
+        ack, (action, saved_card) = await send(save_cb)
+        assert ack[0] == 'answerCallbackQuery' and action == 'editMessageText'
+        assert records['itviec:a']['user_status'] == 'saved'
+        assert records['itviec:a'].get('notified_at') is None
+        assert '⭐ Đã lưu' in saved_card['text']
+        assert button(saved_card, 'Bỏ lưu')
+        # Nhấn lại callback cũ không ghi đè hoặc báo thành công
+        (stale_action, stale_params), = await send(save_cb)
+        assert stale_action == 'answerCallbackQuery' and stale_params['text'] == messages.STALE
+        # Bỏ lưu đưa về trạng thái chưa lựa chọn và đổi lại nút
+        _, (action, unsaved_card) = await send(button(saved_card, 'Bỏ lưu')['callback_data'])
+        assert action == 'editMessageText' and records['itviec:a']['user_status'] is None
+        assert button(unsaved_card, 'Lưu lại')
+        assert records['itviec:a'].get('notified_at') is None
+    bot(scenario)
+
+
+def test_skip_updates_pagination_and_last_job(bot):
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card1) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        # Bỏ qua tin đầu (a) -> chuyển sang tin tiếp theo (b) ở vị trí 1/2
+        _, (action, card_after_first) = await send(button(card1, 'Bỏ qua')['callback_data'])
+        assert action == 'editMessageText' and records['itviec:a']['user_status'] == 'skipped'
+        assert 'Công việc 1/2' in card_after_first['text']
+        assert button(card_after_first, 'Mở trang ứng tuyển')['url'].endswith('/b')
+        # Đi sang tin cuối (c, 2/2) rồi bỏ qua tin cuối -> lùi về 1/1 (b)
+        _, (_, card_last) = await send(button(card_after_first, 'Sau')['callback_data'])
+        assert 'Công việc 2/2' in card_last['text']
+        _, (_, card_only) = await send(button(card_last, 'Bỏ qua')['callback_data'])
+        assert records['itviec:c']['user_status'] == 'skipped'
+        assert 'Công việc 1/1' in card_only['text']
+        assert button(card_only, 'Mở trang ứng tuyển')['url'].endswith('/b')
+        # Bỏ qua tin cuối cùng còn lại -> thông báo hết tin, không còn nút
+        _, (_, empty) = await send(button(card_only, 'Bỏ qua')['callback_data'])
+        assert records['itviec:b']['user_status'] == 'skipped'
+        assert 'Không còn công việc' in empty['text'] and 'reply_markup' not in empty
+        # Không đề xuất lại các tin đã bỏ qua
+        database.list_qualified_jobs.return_value = [
+            r for r in records.values() if r.get('user_status') in (None, 'saved')
+        ]
+        (_, summary2), = await send('/jobs')
+        assert 'Phù hợp: 0' in summary2['text']
+    bot(scenario)
+
+
+def test_apply_cancel_confirm_timezone_and_protection(bot):
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        # Nhấn Tôi đã ứng tuyển -> hiển thị xác nhận
+        _, (action, confirm) = await send(button(card, 'Tôi đã ứng tuyển')['callback_data'])
+        assert action == 'editMessageText'
+        assert 'Bạn đã nộp hồ sơ cho công việc này chưa?' in confirm['text']
+        assert _labels(confirm) == [['✅ Xác nhận', '◀️ Quay lại']]
+        # Hủy xác nhận -> quay lại đúng trang, không đổi database
+        _, (_, back) = await send(button(confirm, 'Quay lại')['callback_data'])
+        assert 'Công việc 1/3' in back['text']
+        assert records['itviec:a'].get('user_status') is None
+        assert records['itviec:a'].get('applied_at') is None
+        # Xác nhận ứng tuyển -> lưu applied_at và hiển thị giờ Asia/Ho_Chi_Minh (03:15 UTC = 10:15 GMT+7)
+        _, (_, confirm2) = await send(button(back, 'Tôi đã ứng tuyển')['callback_data'])
+        _, (action, done) = await send(button(confirm2, 'Xác nhận')['callback_data'])
+        assert action == 'editMessageText'
+        assert records['itviec:a']['user_status'] == 'applied'
+        first_applied_at = records['itviec:a']['applied_at']
+        assert first_applied_at is not None
+        assert '12/05/2026 10:15 (GMT+7)' in done['text']
+        assert records['itviec:a'].get('notified_at') is None
+        # Tiếp tục danh sách không còn tin đã ứng tuyển
+        _, (_, next_card) = await send(button(done, 'Tiếp tục danh sách')['callback_data'])
+        assert 'Công việc 1/2' in next_card['text']
+        assert button(next_card, 'Mở trang ứng tuyển')['url'].endswith('/b')
+        # Nếu tin b bị đánh dấu applied ngoài bot, nhấn Save/Skip không ghi đè applied
+        assert database.mark_applied('itviec:b')
+        b_applied_at = records['itviec:b']['applied_at']
+        ack, (_, next_after_protected) = await send(button(next_card, 'Lưu lại')['callback_data'])
+        assert ack[1]['text'] == messages.APPLIED_PROTECTED and ack[1]['show_alert'] is True
+        assert records['itviec:b']['user_status'] == 'applied'
+        assert records['itviec:b']['applied_at'] == b_applied_at
+        assert 'Công việc 1/1' in next_after_protected['text']
+        # Xác nhận Applied khi tin c đã applied trước đó -> không đổi ngày ứng tuyển ban đầu
+        _, (_, confirm_c) = await send(button(next_after_protected, 'Tôi đã ứng tuyển')['callback_data'])
+        assert database.mark_applied('itviec:c')
+        c_applied_at = records['itviec:c']['applied_at']
+        ack_c, (_, done_c) = await send(button(confirm_c, 'Xác nhận')['callback_data'])
+        assert 'trước đó' in ack_c[1]['text'] and records['itviec:c']['applied_at'] == c_applied_at
+        assert '12/05/2026 10:25 (GMT+7)' in done_c['text'] and 'reply_markup' not in done_c
+    bot(scenario)
+
+
+def test_saved_and_applied_historical_independent_of_latest_search(bot):
+    async def scenario(send, records):
+        # Ghi latest_search.json rỗng để chứng minh /saved và /applied không phụ thuộc vào nó
+        directory = database.ROOT / 'data'
+        directory.mkdir(exist_ok=True)
+        (directory / 'latest_search.json').write_text(json.dumps({'collected': 0, 'ids': [], 'partial': False}))
+
+        # Tạo 2 tin lịch sử quá 30 ngày (kể cả TopDev)
+        old_saved = row('old-s', 8.0) | {
+            'source': 'TopDev', 'job_id': 'topdev:old-s', 'url': 'https://topdev.vn/jobs/old-s',
+            'posted_at': date.today() - timedelta(days=90), 'user_status': 'saved',
+            'title': 'Old Saved AI Intern',
+        }
+        old_applied_1 = row('old-a1', 7.5) | {
+            'source': 'TopDev', 'job_id': 'topdev:old-a1', 'url': 'https://topdev.vn/jobs/old-a1',
+            'posted_at': date.today() - timedelta(days=120), 'user_status': 'applied',
+            'applied_at': datetime(2026, 3, 1, 1, 0, tzinfo=timezone.utc), 'title': 'Older Applied ML',
+        }
+        old_applied_2 = row('old-a2', 8.5) | {
+            'source': 'Glints', 'job_id': 'glints:old-a2', 'url': 'https://glints.com/vn/opportunities/jobs/old-a2',
+            'posted_at': date.today() - timedelta(days=45), 'user_status': 'applied',
+            'applied_at': datetime(2026, 4, 2, 16, 30, tzinfo=timezone.utc), 'title': 'Newer Applied GenAI',
+        }
+        records.clear()
+        records[old_saved['job_id']] = old_saved
+        records[old_applied_1['job_id']] = old_applied_1
+        records[old_applied_2['job_id']] = old_applied_2
+        records['itviec:s2'] = row('s2', 7.0) | {'user_status': 'saved', 'title': 'Second Saved AI'}
+
+        # /saved hiển thị tin lịch sử > 30 ngày, hỗ trợ JD, quay lại giữ đúng trang và bỏ lưu
+        (_, saved1), = await send('/saved')
+        assert '⭐ Công việc đã lưu 1/2' in saved1['text'] and 'Old Saved AI Intern' in saved1['text']
+        _, (_, saved2) = await send(button(saved1, 'Sau')['callback_data'])
+        assert '⭐ Công việc đã lưu 2/2' in saved2['text'] and 'Second Saved AI' in saved2['text']
+        _, (_, jd) = await send(button(saved2, 'chi tiết JD')['callback_data'])
+        assert 'Chi tiết JD' in jd['text']
+        _, (_, back) = await send(button(jd, 'Quay lại')['callback_data'])
+        assert '⭐ Công việc đã lưu 2/2' in back['text']
+        # Bỏ lưu ở /saved cập nhật danh sách ngay
+        _, (_, left) = await send(button(back, 'Bỏ lưu')['callback_data'])
+        assert '⭐ Công việc đã lưu 1/1' in left['text'] and 'Old Saved AI Intern' in left['text']
+        assert records['itviec:s2']['user_status'] is None
+
+        # /applied hiển thị lịch sử từ mới đến cũ theo Asia/Ho_Chi_Minh, không có nút Save/Skip/Apply
+        (_, app1), = await send('/applied')
+        assert 'Lịch sử ứng tuyển 1/2' in app1['text'] and 'Newer Applied GenAI' in app1['text']
+        assert '02/04/2026 23:30 (GMT+7)' in app1['text']
+        flat = [label for line in _labels(app1) for label in line]
+        assert not any(k in label for label in flat for k in ('Lưu lại', 'Bỏ lưu', 'Bỏ qua', 'Tôi đã ứng tuyển'))
+        _, (_, app2) = await send(button(app1, 'Sau')['callback_data'])
+        assert 'Lịch sử ứng tuyển 2/2' in app2['text'] and 'Older Applied ML' in app2['text']
+        assert '01/03/2026 08:00 (GMT+7)' in app2['text']
+        # Xem JD từ /applied trang 2 rồi quay lại vẫn ở /applied trang 2
+        _, (_, app_jd) = await send(button(app2, 'chi tiết JD')['callback_data'])
+        _, (_, app_back) = await send(button(app_jd, 'Quay lại')['callback_data'])
+        assert 'Lịch sử ứng tuyển 2/2' in app_back['text']
+    bot(scenario)
+
+
+def test_stats_and_empty_tracked_lists(bot):
+    async def scenario(send, records):
+        (_, empty_saved), = await send('/saved')
+        assert empty_saved['text'] == messages.EMPTY_SAVED
+        (_, empty_applied), = await send('/applied')
+        assert empty_applied['text'] == messages.EMPTY_APPLIED
+
+        records['itviec:a']['user_status'] = 'saved'
+        records['itviec:b']['user_status'] = 'applied'
+        records['itviec:b']['applied_at'] = datetime(2026, 5, 1, 5, 0, tzinfo=timezone.utc)
+        records['itviec:c']['user_status'] = 'skipped'
+        records['itviec:a']['notified_at'] = datetime(2026, 5, 1, 4, 0, tzinfo=timezone.utc)
+        (_, reply), = await send('/stats')
+        assert 'Tổng công việc trong database: <b>3</b>' in reply['text']
+        assert 'Đạt điều kiện matching (≥ 6.5/10): <b>3</b>' in reply['text']
+        assert 'Đã thông báo thành công: <b>1</b>' in reply['text']
+        assert 'Yêu thích (đã lưu): <b>1</b>' in reply['text']
+        assert 'Đã ứng tuyển: <b>1</b>' in reply['text']
+        assert 'Đã bỏ qua: <b>1</b>' in reply['text']
+        database.get_stats.assert_called_once_with(6.5)
+    bot(scenario)
+
+
+def test_unauthorized_denied_on_new_commands(bot):
+    async def scenario(send, records):
+        for kwargs in ({'user': OWNER | {'id': 999}}, {'chat': CHAT | {'id': 888}}, {'chat': CHAT | {'type': 'group'}}):
+            for cmd in ('/saved', '/applied', '/stats'):
+                assert all(p['text'] == messages.DENIED for _, p in await send(cmd, **kwargs))
+        database.list_saved_jobs.assert_not_called()
+        database.list_applied_jobs.assert_not_called()
+        database.get_stats.assert_not_called()
+    bot(scenario)
+
+
+def test_database_disconnect_never_reports_success(bot):
+    async def scenario(send, records):
+        (_, summary), = await send('/jobs')
+        _, (_, card) = await send(button(summary, 'Xem danh sách')['callback_data'])
+        save_cb = button(card, 'Lưu lại')['callback_data']
+        skip_cb = button(card, 'Bỏ qua')['callback_data']
+
+        database.save_job.side_effect = RuntimeError('PostgreSQL disconnected')
+        (action, params), = await send(save_cb)
+        assert action == 'answerCallbackQuery' and params['text'] == messages.ACTION_ERROR
+        assert params['show_alert'] is True and records['itviec:a'].get('user_status') is None
+
+        database.skip_job.side_effect = RuntimeError('PostgreSQL disconnected')
+        (action, params), = await send(skip_cb)
+        assert action == 'answerCallbackQuery' and params['text'] == messages.ACTION_ERROR
+        assert records['itviec:a'].get('user_status') is None
+
+        # Lỗi khi xác nhận Applied không báo đã ứng tuyển
+        _, (_, confirm) = await send(button(card, 'Tôi đã ứng tuyển')['callback_data'])
+        database.mark_applied.side_effect = RuntimeError('PostgreSQL disconnected')
+        (action, params), = await send(button(confirm, 'Xác nhận')['callback_data'])
+        assert action == 'answerCallbackQuery' and params['text'] == messages.ACTION_ERROR
+        assert records['itviec:a'].get('user_status') is None
+
+        # Lỗi trên /saved, /applied, /stats
+        for fn, cmd in ((database.list_saved_jobs, '/saved'),
+                        (database.list_applied_jobs, '/applied'),
+                        (database.get_stats, '/stats')):
+            fn.side_effect = RuntimeError('PostgreSQL disconnected')
+            (_, err), = await send(cmd)
+            assert err['text'] == messages.ERROR
+    bot(scenario)
+
+
+def test_concurrent_double_click_blocked_and_bot_restart_preserves_state(offline, monkeypatch):
+    rows = [row('a', 9), row('b', 8)]
+    records = {r['job_id']: r for r in rows}
+    applied_time = datetime(2026, 5, 12, 4, 0, tzinfo=timezone.utc)
+
+    def save_job(job_id):
+        records[job_id]['user_status'] = 'saved'
+        return True
+
+    def mark_applied(job_id):
+        if records[job_id].get('applied_at'):
+            return False
+        records[job_id]['user_status'] = 'applied'
+        records[job_id]['applied_at'] = applied_time
+        return True
+
+    monkeypatch.setattr(database, 'list_qualified_jobs', Mock(
+        side_effect=lambda *a: [r for r in records.values() if r.get('user_status') in (None, 'saved')]))
+    monkeypatch.setattr(database, 'get_job', Mock(side_effect=records.get))
+    monkeypatch.setattr(database, 'save_job', Mock(side_effect=save_job))
+    monkeypatch.setattr(database, 'mark_applied', Mock(side_effect=mark_applied))
+    monkeypatch.setattr(database, 'list_saved_jobs', Mock(
+        side_effect=lambda: [r for r in records.values() if r.get('user_status') == 'saved']))
+    monkeypatch.setattr(database, 'list_applied_jobs', Mock(
+        side_effect=lambda: [r for r in records.values() if r.get('user_status') == 'applied']))
+    monkeypatch.setattr(handlers, '_error', fail_handler)
+
+    calls = []
+
+    async def request(self, url, method, request_data=None, **kw):
+        action = url.rsplit('/', 1)[-1]
+        params = request_data.parameters if request_data else {}
+        if action == 'getMe':
+            result = BOT
+        else:
+            calls.append((action, params))
+            result = True if action == 'answerCallbackQuery' else {
+                'message_id': 50, 'date': 123, 'chat': CHAT, 'text': params['text'], 'from': BOT,
+            }
+        return 200, json.dumps({'ok': True, 'result': result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, 'do_request', request)
+
+    def start_app():
+        apps = []
+        monkeypatch.setattr(Application, 'run_polling', lambda app, **kw: apps.append(app))
+        assert main.main() == 0
+        return apps[0]
+
+    async def make_send(app, text):
+        message = {'message_id': 50, 'date': 123, 'chat': CHAT, 'from': BOT, 'text': 'demo'}
+        if text.startswith('/'):
+            message.update({'from': OWNER, 'text': text, 'entities': [
+                {'type': 'bot_command', 'offset': 0, 'length': len(text)}]})
+            data = {'message': message}
+        else:
+            data = {'callback_query': {'id': 'cb', 'chat_instance': 'test', 'from': OWNER,
+                                       'message': message, 'data': text}}
+        before = len(calls)
+        await app.process_update(Update.de_json({'update_id': 1, **data}, app.bot))
+        return calls[before:]
+
+    async def scenario():
+        # Phiên 1: lưu a, ứng tuyển b, kiểm tra chống nhấn nút đồng thời
+        app1 = start_app()
+        async with app1:
+            (_, summary), = await make_send(app1, '/jobs')
+            _, (_, card) = await make_send(app1, button(summary, 'Xem danh sách')['callback_data'])
+            save_cb = button(card, 'Lưu lại')['callback_data']
+            # Giả lập đang xử lý 1 callback (busy=True) khi nhấn đúp
+            app1.bot_data['busy'] = True
+            (act, params), = await make_send(app1, save_cb)
+            assert act == 'answerCallbackQuery' and params['text'] == messages.BUSY
+            database.save_job.assert_not_called()
+            app1.bot_data['busy'] = False
+
+            _, (_, saved_card) = await make_send(app1, save_cb)
+            old_cb = button(saved_card, 'Sau')['callback_data']
+            _, (_, card_b) = await make_send(app1, old_cb)
+            _, (_, confirm_b) = await make_send(app1, button(card_b, 'Tôi đã ứng tuyển')['callback_data'])
+            await make_send(app1, button(confirm_b, 'Xác nhận')['callback_data'])
+
+        # Phiên 2 (sau khi bot restart): nút cũ hết hiệu lực, trạng thái DB vẫn còn nguyên
+        app2 = start_app()
+        async with app2:
+            (act, params), = await make_send(app2, old_cb)
+            assert act == 'answerCallbackQuery' and params['text'] == messages.STALE
+            (_, saved_view), = await make_send(app2, '/saved')
+            assert '⭐ Công việc đã lưu 1/1' in saved_view['text'] and button(saved_view, 'Bỏ lưu')
+            (_, applied_view), = await make_send(app2, '/applied')
+            assert '12/05/2026 11:00 (GMT+7)' in applied_view['text']
+            (_, jobs_summary), = await make_send(app2, '/jobs')
+            assert 'Phù hợp: 1' in jobs_summary['text']
+
+    asyncio.run(scenario())

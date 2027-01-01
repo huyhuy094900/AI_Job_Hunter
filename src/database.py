@@ -177,12 +177,22 @@ def _set_status(job_id: str, status: str) -> bool:
     return bool(_query("""
         update job_hunter.jobs set user_status = %s, updated_at = current_timestamp,
             applied_at = case when %s = 'applied' then current_timestamp else null end
-        where job_id = %s and applied_at is null returning job_id
+        where job_id = %s and applied_at is null
+          and (user_status is null or user_status <> 'applied')
+        returning job_id
     """, (status, status, job_id)))
 
 
 def save_job(job_id: str) -> bool:
     return _set_status(job_id, "saved")
+
+
+def unsave_job(job_id: str) -> bool:
+    return bool(_query("""
+        update job_hunter.jobs set user_status = null, updated_at = current_timestamp
+        where job_id = %s and user_status = 'saved' and applied_at is null
+        returning job_id
+    """, (job_id,)))
 
 
 def skip_job(job_id: str) -> bool:
@@ -199,3 +209,22 @@ def list_saved_jobs() -> list[dict]:
 
 def list_applied_jobs() -> list[dict]:
     return _query("select * from job_hunter.jobs where user_status = 'applied' order by applied_at desc, job_id")
+
+
+def get_stats(threshold: float = 6.5) -> dict[str, int]:
+    if type(threshold) not in (float, int) or not 0 <= threshold <= 10:
+        raise ValueError("Ngưỡng điểm phải là số từ 0 đến 10.")
+    rows = _query("""
+        select
+            count(*) as total,
+            count(*) filter (
+                where scored_at is not null and eligible is true and ai_score between %s and 10
+            ) as qualified,
+            count(*) filter (where notified_at is not null) as notified,
+            count(*) filter (where user_status = 'saved') as saved,
+            count(*) filter (where user_status = 'applied') as applied,
+            count(*) filter (where user_status = 'skipped') as skipped
+        from job_hunter.jobs
+    """, (threshold,))
+    row = dict(rows[0]) if rows else {}
+    return {key: int(row.get(key) or 0) for key in ("total", "qualified", "notified", "saved", "applied", "skipped")}
